@@ -116,31 +116,6 @@ useEffect(() => {
         'Document uploaded and encrypted successfully!'
       )
       setSelectedFile(null)
-      // Select or deselect an individual document
-      const handleSelectDocument = (documentId) => {
-        setSelectedDocuments((previous) =>
-          previous.includes(documentId)
-          ? previous.filter((id) => id !== documentId)
-          : [...previous, documentId]
-        )
-      }
-      // Select or deselect all filtered documents
-    const handleSelectAll = () => {
-      const filteredIds = filteredDocuments.map((doc) => doc._id)
-      const allSelected = filteredIds.every((id) =>
-        selectedDocuments.includes(id)
-    )
-    if (allSelected) {
-      setSelectedDocuments((previous) =>
-        previous.filter((id) => !filteredIds.includes(id))
-    )
-  } else {
-    setSelectedDocuments((previous) => [
-      ...new Set([...previous, ...filteredIds]),
-    ])
-  }
-}
-
       // Clear the file input
       const fileInput = document.getElementById('document-upload')
       if (fileInput) {
@@ -152,6 +127,73 @@ useEffect(() => {
       setDocumentError(error.message)
     } finally {
       setUploading(false)
+    }
+  }
+
+  // Select or deselect an individual document
+  const handleSelectDocument = (documentId) => {
+    setSelectedDocuments((previous) =>
+      previous.includes(documentId)
+        ? previous.filter((id) => id !== documentId)
+        : [...previous, documentId]
+    )
+  }
+
+  // Select or deselect all currently filtered documents
+  const handleSelectAll = () => {
+    const filteredIds = filteredDocuments.map((doc) => doc._id)
+    const allSelected =
+      filteredIds.length > 0 &&
+      filteredIds.every((id) => selectedDocuments.includes(id))
+
+    if (allSelected) {
+      setSelectedDocuments((previous) =>
+        previous.filter((id) => !filteredIds.includes(id))
+      )
+    } else {
+      setSelectedDocuments((previous) => [
+        ...new Set([...previous, ...filteredIds]),
+      ])
+    }
+  }
+
+  // Move selected documents to the Recycle Bin
+  const handleBulkDelete = async () => {
+    if (selectedDocuments.length === 0) return
+
+    const confirmed = window.confirm(
+      `Move ${selectedDocuments.length} selected document(s) to the Recycle Bin?`
+    )
+    if (!confirmed) return
+
+    setDocumentError('')
+    setDocumentMessage('')
+
+    try {
+      const results = await Promise.all(
+        selectedDocuments.map((documentId) =>
+          fetch(`${API_URL}/api/documents/${documentId}`, {
+            method: 'DELETE',
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          })
+        )
+      )
+
+      const failedCount = results.filter((response) => !response.ok).length
+
+      setSelectedDocuments([])
+      await loadDocuments()
+      await loadTrash()
+
+      if (failedCount > 0) {
+        throw new Error(`${failedCount} document(s) could not be moved to the Recycle Bin.`)
+      }
+
+      setDocumentMessage('Selected documents moved to the Recycle Bin.')
+    } catch (error) {
+      setDocumentError(error.message)
     }
   }
 
@@ -223,8 +265,8 @@ useEffect(() => {
       )
       const data = await response.json()
 
-      if (!response.ok) { 
-
+      if (!response.ok) {
+        throw new Error(data.detail || 'Document restoration failed')
       }
 
       setDocumentMessage('Document restored successfully!')
@@ -602,7 +644,16 @@ useEffect(() => {
                               className="border-b border-slate-500/10"
                             >
                               <td className="py-4 font-medium">
-                                {doc.title}
+                                <div className="flex items-center gap-2">
+                                  <span>{doc.title}</span>
+                                  <span
+                                    title="Encrypted with AES-256-GCM"
+                                    className="text-emerald-400"
+                                    aria-label="Encrypted"
+                                  >
+                                    🔒
+                                  </span>
+                                </div>
                               </td>
 
                               <td className="py-4 uppercase">
@@ -756,6 +807,15 @@ useEffect(() => {
  
  
 
+                  {/* Delete Selected Documents */}
+                  <button
+                    onClick={handleBulkDelete}
+                    disabled={selectedDocuments.length === 0}
+                    className="rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-40 disabled:cursor-not-allowed px-4 py-3 text-white text-sm font-semibold"
+                  >
+                    Delete Selected ({selectedDocuments.length})
+                  </button>
+
                   {/* Refresh Documents */}
                   <button
                     onClick={loadDocuments}
@@ -785,26 +845,27 @@ useEffect(() => {
                   <table className="w-full text-sm text-left">
                     <thead className={muted}>
                       <tr className="border-b border-slate-500/20">
-                        <th className="py-3">
-                            <input
-                            type="checkbox"
-                            checked={
-                              filteredDocuments.length > 0 &&
-                              filteredDocuments.every((doc) =>
-                                selectedDocuments.includes(doc._id)
-                            )
-                          }
-                          onChange={handleSelectAll}
-                          aria-label="Select all documents"
-                          />
-                        </th>
-                        <th className="py-3">Document</th>
-                        <th className="py-3">Type</th>
-                        <th className="py-3">Size</th>
-                        <th className="py-3">Date Added</th>
-                        <th className="py-3">Action</th>
+                      <th className="py-3">
+                        <input
+                        type="checkbox"
+                        checked={
+                          filteredDocuments.length > 0 &&
+                          filteredDocuments.every((doc) =>
+                            selectedDocuments.includes(doc._id)
+                        )
+                      }
+                      onChange={handleSelectAll}
+                      aria-label="Select all documents"
+                      className="h-4 w-4 accent-cyan-500"
+                      />
+                      </th>
+                      <th className="py-3">Document</th>
+                      <th className="py-3">Type</th>
+                      <th className="py-3">Size</th>
+                      <th className="py-3">Date Added</th>
+                      <th className="py-3">Action</th>
                       </tr>
-                    </thead>
+                      </thead>
 
                     <tbody>
                       {filteredDocuments.map((doc) => (
@@ -812,9 +873,26 @@ useEffect(() => {
                           key={doc._id}
                           className="border-b border-slate-500/10"
                         >
+                          <td className="py-4">
+                            <input
+                            type="checkbox"
+                            checked={selectedDocuments.includes(doc._id)}
+                            onChange={() => handleSelectDocument(doc._id)}
+                            className="h-4 w-4 accent-cyan-500"
+                            aria-label={`Select ${doc.title}`}
+                            />
+                            </td>
                           <td className="py-4 font-medium">
-                            {doc.title}
-                          </td>
+                            <div className="flex items-center gap-2">
+                              <span>{doc.title}</span>
+                              <span
+                                title="Encrypted with AES-256-GCM"
+                                className="text-emerald-400"
+                              >
+                                🔒
+                              </span>
+                            </div>
+                            </td>
 
                           <td className="py-4 uppercase">
                             {doc.file_type?.replace('.', '')}
@@ -973,366 +1051,6 @@ useEffect(() => {
             </section>
 
          
-          ) : activePage === 'Recycle Bin' ? (
-
-            /* Recycle Bin */
-            <section className={`rounded-2xl border p-6 ${panel}`}>
-
-              {/* Recycle Bin Header */}
-              <div className="mb-6">
-                <h3 className="text-xl font-bold">
-                  Recycle Bin
-                </h3>
-
-                <p className={`text-sm mt-1 ${muted}`}>
-                  Restore or permanently delete your removed documents.
-                </p>
-              </div>
-
-              {/* Success and Error Messages */}
-              {documentError && (
-                <p className="text-red-400 text-sm mb-4">
-                  {documentError}
-                </p>
-              )}
-
-              {documentMessage && (
-                <p className="text-emerald-400 text-sm mb-4">
-                  {documentMessage}
-                </p>
-              )}
-
-              {/* Loading State */}
-              {loadingTrash ? (
-                <p className={muted}>
-                  Loading deleted documents...
-                </p>
-
-              ) : deletedDocuments.length === 0 ? (
-
-                /* Empty Recycle Bin */
-                <div className="text-center py-12">
-                  <div className="text-5xl mb-4">
-                    🗑️
-                  </div>
-
-                  <h4 className="font-semibold text-lg">
-                    Your Recycle Bin is empty
-                  </h4>
-
-                  <p className={`text-sm mt-2 ${muted}`}>
-                    Deleted documents will appear here.
-                  </p>
-                </div>
-
-              ) : (
-
-                /* Deleted Documents Table */
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm text-left">
-
-                    <thead className={muted}>
-                      <tr className="border-b border-slate-500/20">
-                        <th className="py-3">Document</th>
-                        <th className="py-3">Type</th>
-                        <th className="py-3">Size</th>
-                        <th className="py-3">Actions</th>
-                      </tr>
-                    </thead>
-
-                    <tbody>
-                      {deletedDocuments.map((doc) => (
-                        <tr
-                          key={doc._id}
-                          className="border-b border-slate-500/10"
-                        >
-
-                          <td className="py-4 font-medium">
-                            {doc.title}
-                          </td>
-
-                          <td className="py-4 uppercase">
-                            {doc.file_type?.replace('.', '')}
-                          </td>
-
-                          <td className={`py-4 ${muted}`}>
-                            {(
-                              (doc.file_size || 0) /
-                              (1024 * 1024)
-                            ).toFixed(2)} MB
-                          </td>
-
-                          <td className="py-4">
-                            <div className="flex flex-wrap gap-2">
-
-                              {/* Restore Button */}
-                              <button
-                                onClick={() => handleRestore(doc._id)}
-                                className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-2 text-white text-xs font-semibold transition"
-                              >
-                                ↶ Restore
-                              </button>
-
-                              {/* Permanent Delete Button */}
-                              <button
-                                onClick={() =>
-                                  handlePermanentDelete(doc._id)
-                                }
-                                className="rounded-lg bg-red-600 hover:bg-red-700 px-3 py-2 text-white text-xs font-semibold transition"
-                              >
-                                Delete Forever
-                              </button>
-
-                            </div>
-                          </td>
-
-                        </tr>
-                      ))}
-                    </tbody>
-
-                  </table>
-                </div>
-              )}
-
-            </section>
-
-          
-          ) : activePage === 'Recycle Bin' ? (
-
-            /* Recycle Bin */
-            <section className={`rounded-2xl border p-6 ${panel}`}>
-
-              {/* Recycle Bin Header */}
-              <div className="mb-6">
-                <h3 className="text-xl font-bold">
-                  Recycle Bin
-                </h3>
-
-                <p className={`text-sm mt-1 ${muted}`}>
-                  Restore or permanently delete your removed documents.
-                </p>
-              </div>
-
-              {/* Success and Error Messages */}
-              {documentError && (
-                <p className="text-red-400 text-sm mb-4">
-                  {documentError}
-                </p>
-              )}
-
-              {documentMessage && (
-                <p className="text-emerald-400 text-sm mb-4">
-                  {documentMessage}
-                </p>
-              )}
-
-              {/* Loading State */}
-              {loadingTrash ? (
-                <p className={muted}>
-                  Loading deleted documents...
-                </p>
-
-              ) : deletedDocuments.length === 0 ? (
-
-                /* Empty Recycle Bin */
-                <div className="text-center py-12">
-                  <div className="text-5xl mb-4">
-                    🗑️
-                  </div>
-
-                  <h4 className="font-semibold text-lg">
-                    Your Recycle Bin is empty
-                  </h4>
-
-                  <p className={`text-sm mt-2 ${muted}`}>
-                    Deleted documents will appear here.
-                  </p>
-                </div>
-
-              ) : (
-
-                /* Deleted Documents Table */
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm text-left">
-
-                    <thead className={muted}>
-                      <tr className="border-b border-slate-500/20">
-                        <th className="py-3">Document</th>
-                        <th className="py-3">Type</th>
-                        <th className="py-3">Size</th>
-                        <th className="py-3">Actions</th>
-                      </tr>
-                    </thead>
-
-                    <tbody>
-                      {deletedDocuments.map((doc) => (
-                        <tr
-                          key={doc._id}
-                          className="border-b border-slate-500/10"
-                        >
-
-                          <td className="py-4 font-medium">
-                            {doc.title}
-                          </td>
-
-                          <td className="py-4 uppercase">
-                            {doc.file_type?.replace('.', '')}
-                          </td>
-
-                          <td className={`py-4 ${muted}`}>
-                            {(
-                              (doc.file_size || 0) /
-                              (1024 * 1024)
-                            ).toFixed(2)} MB
-                          </td>
-
-                          <td className="py-4">
-                            <div className="flex flex-wrap gap-2">
-
-                              {/* Restore Button */}
-                              <button
-                                onClick={() => handleRestore(doc._id)}
-                                className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-2 text-white text-xs font-semibold transition"
-                              >
-                                ↶ Restore
-                              </button>
-
-                              {/* Permanent Delete Button */}
-                              <button
-                                onClick={() =>
-                                  handlePermanentDelete(doc._id)
-                                }
-                                className="rounded-lg bg-red-600 hover:bg-red-700 px-3 py-2 text-white text-xs font-semibold transition"
-                              >
-                                Delete Forever
-                              </button>
-
-                            </div>
-                          </td>
-
-                        </tr>
-                      ))}
-                    </tbody>
-
-                  </table>
-                </div>
-              )}
-
-            </section>
-            ) : activePage === 'Recycle Bin' ? (
-               /* Recycle Bin */
-            <section className={`rounded-2xl border p-6 ${panel}`}>
-
-              {/* Recycle Bin Header */}
-              <div className="mb-6">
-                <h3 className="text-xl font-bold">
-                  Recycle Bin
-                </h3>
-                 <p className={`text-sm mt-1 ${muted}`}>
-                  Restore or permanently delete your removed documents.
-                </p>
-              </div>
-               {/* Success and Error Messages */}
-              {documentError && (
-                <p className="text-red-400 text-sm mb-4">
-                  {documentError}
-                </p>
-              )}
-               {documentMessage && (
-                <p className="text-emerald-400 text-sm mb-4">
-                  {documentMessage}
-                </p>
-              )}
-
-              {/* Loading State */}
-              {loadingTrash ? (
-                <p className={muted}>
-                  Loading deleted documents...
-                </p>
-                 ) : deletedDocuments.length === 0 ? (
-
-                /* Empty Recycle Bin */
-                <div className="text-center py-12">
-                  <div className="text-5xl mb-4">
-                    🗑️
-                  </div>
-
-                  <h4 className="font-semibold text-lg">
-                    Your Recycle Bin is empty
-                  </h4>
-
-                  <p className={`text-sm mt-2 ${muted}`}>
-                    Deleted documents will appear here.
-                  </p>
-                </div>
-                ) : (
-
-                /* Deleted Documents Table */
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm text-left">
-
-                    <thead className={muted}>
-                      <tr className="border-b border-slate-500/20">
-                        <th className="py-3">Document</th>
-                        <th className="py-3">Type</th>
-                        <th className="py-3">Size</th>
-                        <th className="py-3">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {deletedDocuments.map((doc) => (
-                        <tr
-                          key={doc._id}
-                          className="border-b border-slate-500/10"
-                        >
-
-                          <td className="py-4 font-medium">
-                            {doc.title}
-                          </td>
-
-                          <td className="py-4 uppercase">
-                            {doc.file_type?.replace('.', '')}
-                          </td>
-
-                          <td className={`py-4 ${muted}`}>
-                            {(
-                              (doc.file_size || 0) /
-                              (1024 * 1024)
-                            ).toFixed(2)} MB
-                          </td>
-
-                          <td className="py-4">
-                            <div className="flex flex-wrap gap-2">
-
-                              {/* Restore Button */}
-                              <button
-                                onClick={() => handleRestore(doc._id)}
-                                className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-2 text-white text-xs font-semibold transition"
-                              >
-                                ↶ Restore
-                              </button>
-
-                              {/* Permanent Delete Button */}
-                              <button
-                                onClick={() =>
-                                  handlePermanentDelete(doc._id)
-                                }
-                                className="rounded-lg bg-red-600 hover:bg-red-700 px-3 py-2 text-white text-xs font-semibold transition"
-                              >
-                                Delete Forever
-                              </button>
-
-                            </div>
-                          </td>
-
-                        </tr>
-                      ))}
-                    </tbody>
-
-                  </table>
-                </div>
-              )}
-            </section>
           ) : (
               /* Other Pages */
             <section className={`rounded-2xl border p-8 ${panel}`}>
