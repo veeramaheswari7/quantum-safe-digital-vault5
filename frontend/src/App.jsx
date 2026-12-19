@@ -619,9 +619,10 @@ useEffect(() => {
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm text-left">
                       <thead className={muted}>
-                        <tr className="border-b border-slate-500/20">
+                        <tr>
                           <th className="py-3">Document</th>
                           <th className="py-3">Type</th>
+                          <th className="py-3">Encryption Status</th>
                           <th className="py-3">Size</th>
                           <th className="py-3">Date Added</th>
                         </tr>
@@ -631,7 +632,7 @@ useEffect(() => {
                         {documents.length === 0 ? (
                           <tr>
                             <td
-                              colSpan="4"
+                              colSpan="5"
                               className={`py-5 text-center ${muted}`}
                             >
                               No documents uploaded yet.
@@ -644,20 +645,23 @@ useEffect(() => {
                               className="border-b border-slate-500/10"
                             >
                               <td className="py-4 font-medium">
-                                <div className="flex items-center gap-2">
-                                  <span>{doc.title}</span>
-                                  <span
-                                    title="Encrypted with AES-256-GCM"
-                                    className="text-emerald-400"
-                                    aria-label="Encrypted"
-                                  >
-                                    🔒
-                                  </span>
-                                </div>
+                                {doc.title}
                               </td>
 
                               <td className="py-4 uppercase">
                                 {doc.file_type?.replace('.', '')}
+                              </td>
+
+                              <td className="py-4">
+                                {doc.encryption_algorithm === 'AES-256-GCM' ? (
+                                  <span className="text-emerald-400 font-medium">
+                                    🔒 Encrypted
+                                  </span>
+                                ) : (
+                                  <span className="text-amber-400 font-medium">
+                                    ⚠ Not verified
+                                  </span>
+                                )}
                               </td>
 
                               <td className={`py-4 ${muted}`}>
@@ -861,6 +865,7 @@ useEffect(() => {
                       </th>
                       <th className="py-3">Document</th>
                       <th className="py-3">Type</th>
+                      <th className="py-3">Encryption Status</th>
                       <th className="py-3">Size</th>
                       <th className="py-3">Date Added</th>
                       <th className="py-3">Action</th>
@@ -883,19 +888,23 @@ useEffect(() => {
                             />
                             </td>
                           <td className="py-4 font-medium">
-                            <div className="flex items-center gap-2">
-                              <span>{doc.title}</span>
-                              <span
-                                title="Encrypted with AES-256-GCM"
-                                className="text-emerald-400"
-                              >
-                                🔒
-                              </span>
-                            </div>
-                            </td>
+                            {doc.title}
+                          </td>
 
                           <td className="py-4 uppercase">
                             {doc.file_type?.replace('.', '')}
+                          </td>
+
+                          <td className="py-4">
+                            {doc.encryption_algorithm === 'AES-256-GCM' ? (
+                              <span className="text-emerald-400 font-medium">
+                                🔒 Encrypted
+                              </span>
+                            ) : (
+                              <span className="text-amber-400 font-medium">
+                                ⚠ Not verified
+                              </span>
+                            )}
                           </td>
 
                           <td className={`py-4 ${muted}`}>

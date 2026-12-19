@@ -17,7 +17,7 @@ from cryptography.exceptions import InvalidTag
 
 from app.api.security import get_current_user
 from app.database.connection import database
-from app.services.encryption import encrypt_file, decrypt_file
+from app.services.encryption import encrypt_file_v2, decrypt_file
 
 
 router = APIRouter(
@@ -40,7 +40,7 @@ MAX_FILE_SIZE = 10 * 1024 * 1024
 
 
 # --------------------------------------------------
-# UPLOAD DOCUMENT
+# UPLOAD DOCUMENT - VERSION 2 (HKDF + AES-256-GCM)
 # --------------------------------------------------
 
 @router.post("/upload")
@@ -69,7 +69,8 @@ async def upload_document(
     file_path = UPLOAD_DIR / stored_filename
 
     try:
-        encryption_result = encrypt_file(file_data)
+        # Encrypt using HKDF-derived AES-256-GCM key
+        encryption_result = encrypt_file_v2(file_data)
 
         with file_path.open("wb") as destination:
             destination.write(encryption_result["encrypted_data"])
@@ -81,8 +82,13 @@ async def upload_document(
             "file_type": file_extension,
             "file_size": len(file_data),
             "owner_id": str(current_user["_id"]),
+
+            # Encryption metadata
             "nonce": encryption_result["nonce"],
-            "encryption_algorithm": "AES-256-GCM",
+            "salt": encryption_result["salt"],
+            "encryption_version": encryption_result["encryption_version"],
+            "encryption_algorithm": encryption_result["encryption_algorithm"],
+
             "status": "active",
             "created_at": datetime.now(timezone.utc)
         }
@@ -93,7 +99,8 @@ async def upload_document(
             "message": "Document uploaded and encrypted successfully",
             "document_id": str(result.inserted_id),
             "filename": original_filename,
-            "encryption": "AES-256-GCM"
+            "encryption": encryption_result["encryption_algorithm"],
+            "encryption_version": encryption_result["encryption_version"]
         }
 
     except Exception:
@@ -123,6 +130,7 @@ def get_my_documents(
     for document in documents:
         document["_id"] = str(document["_id"])
         document.pop("nonce", None)
+        document.pop("salt", None)
 
     return documents
 
@@ -145,6 +153,7 @@ def get_deleted_documents(
     for document in documents:
         document["_id"] = str(document["_id"])
         document.pop("nonce", None)
+        document.pop("salt", None)
 
     return documents
 
@@ -203,6 +212,7 @@ def delete_document(
     except Exception:
         if trash_path.exists() and not source_path.exists():
             shutil.move(str(trash_path), str(source_path))
+
         raise HTTPException(
             status_code=500,
             detail="Could not move document to Recycle Bin"
@@ -271,6 +281,7 @@ def restore_document(
     except Exception:
         if upload_path.exists() and not trash_path.exists():
             shutil.move(str(upload_path), str(trash_path))
+
         raise HTTPException(
             status_code=500,
             detail="Could not restore document"
@@ -372,9 +383,13 @@ def download_document(
     try:
         encrypted_data = file_path.read_bytes()
 
+        # Existing documents without a version are treated as Version 1.
+        # New documents use Version 2 with their stored HKDF salt.
         original_data = decrypt_file(
-            document["nonce"],
-            encrypted_data
+            nonce=document["nonce"],
+            encrypted_data=encrypted_data,
+            encryption_version=document.get("encryption_version", 1),
+            salt=document.get("salt")
         )
 
     except InvalidTag:
