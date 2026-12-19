@@ -28,6 +28,22 @@ def get_database():
     return database
 
 
+def get_collection(collection_name: str = "documents"):
+    """
+    Return a MongoDB collection.
+
+    Default collection: documents
+    Test collection: migration_test_documents
+    """
+    if (
+        not isinstance(collection_name, str)
+        or not collection_name.strip()
+    ):
+        raise ValueError("Invalid collection name")
+
+    return get_database()[collection_name]
+
+
 def check_database_connection():
     """Check whether MongoDB is reachable."""
     client.admin.command("ping")
