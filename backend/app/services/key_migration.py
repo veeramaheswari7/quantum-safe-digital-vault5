@@ -142,7 +142,10 @@ def migrate_document(
                 document_id
             )
             return False
-
+        if document_key_version == new_key_version:
+            raise ValueError(
+                "Document's current key version and new key version must differ"
+            )
         # Use explicitly supplied key only when its version matches.
         if (
             old_key is not None
