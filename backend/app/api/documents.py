@@ -17,7 +17,13 @@ from cryptography.exceptions import InvalidTag
 
 from app.api.security import get_current_user
 from app.database.connection import database
+
 from app.services.encryption import encrypt_file_v2, decrypt_file
+from app.services.key_manager import (
+    get_current_key_version,
+    get_current_master_key,
+    load_master_key
+)
 
 
 router = APIRouter(
@@ -69,8 +75,15 @@ async def upload_document(
     file_path = UPLOAD_DIR / stored_filename
 
     try:
-        # Encrypt using HKDF-derived AES-256-GCM key
-        encryption_result = encrypt_file_v2(file_data)
+        # Get the currently active master key and its version.
+        current_key_version = get_current_key_version()
+        current_master_key = get_current_master_key()
+
+        # Encrypt using the active master key.
+        encryption_result = encrypt_file_v2(
+            file_data,
+            master_key=current_master_key
+        )
 
         with file_path.open("wb") as destination:
             destination.write(encryption_result["encrypted_data"])
@@ -89,6 +102,9 @@ async def upload_document(
             "encryption_version": encryption_result["encryption_version"],
             "encryption_algorithm": encryption_result["encryption_algorithm"],
 
+            # Master key version tracking
+            "key_version": current_key_version,
+
             "status": "active",
             "created_at": datetime.now(timezone.utc)
         }
@@ -100,7 +116,8 @@ async def upload_document(
             "document_id": str(result.inserted_id),
             "filename": original_filename,
             "encryption": encryption_result["encryption_algorithm"],
-            "encryption_version": encryption_result["encryption_version"]
+            "encryption_version": encryption_result["encryption_version"],
+            "key_version": current_key_version
         }
 
     except Exception:
@@ -383,13 +400,22 @@ def download_document(
     try:
         encrypted_data = file_path.read_bytes()
 
-        # Existing documents without a version are treated as Version 1.
-        # New documents use Version 2 with their stored HKDF salt.
+        encryption_version = document.get("encryption_version", 1)
+
+        # Version-aware master key selection.
+        if encryption_version == 2:
+            key_version = str(document.get("key_version", "1"))
+            master_key = load_master_key(key_version)
+        else:
+            master_key = None
+
+        # Decrypt the document.
         original_data = decrypt_file(
             nonce=document["nonce"],
             encrypted_data=encrypted_data,
-            encryption_version=document.get("encryption_version", 1),
-            salt=document.get("salt")
+            encryption_version=encryption_version,
+            salt=document.get("salt"),
+            master_key=master_key
         )
 
     except InvalidTag:

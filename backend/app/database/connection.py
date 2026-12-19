@@ -23,6 +23,12 @@ client = MongoClient(
 database = client[DATABASE_NAME]
 
 
+def get_database():
+    """Return the MongoDB database instance."""
+    return database
+
+
 def check_database_connection():
+    """Check whether MongoDB is reachable."""
     client.admin.command("ping")
     return True
