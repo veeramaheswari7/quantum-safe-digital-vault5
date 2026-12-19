@@ -185,6 +185,34 @@ def test_deleted_document_migration():
     print("Deleted document migration: PASSED")
 
 
+def test_key_version_collision():
+    """Reject migration when source and destination versions match."""
+
+    plaintext = b"Key version collision test"
+
+    document, _ = create_test_document(
+        plaintext,
+        encryption_version=2,
+        key_version=OLD_KEY_VERSION,
+    )
+
+    try:
+        migrate_document(
+            document=document,
+            new_key=NEW_KEY,
+            new_key_version=OLD_KEY_VERSION,
+            collection_name=TEST_COLLECTION,
+        )
+
+        raise AssertionError(
+            "Expected key-version collision to be rejected"
+        )
+
+    except ValueError as error:
+        assert "version" in str(error).lower()
+
+    print("Key version collision protection: PASSED")
+
 def cleanup():
     """Remove only records and files belonging to this test run."""
 
@@ -226,6 +254,7 @@ if __name__ == "__main__":
         test_v1_to_v2_migration()
         test_v2_to_v2_migration()
         test_deleted_document_migration()
+        test_key_version_collision()
 
         print("\nAll migration tests passed!")
 
