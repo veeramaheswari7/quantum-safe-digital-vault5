@@ -2,6 +2,75 @@
 import { useState, useEffect } from 'react'
 import Login from './login.jsx'
 
+// Reusable lock icon
+function LockIcon({ circular = false }) {
+  return (
+    <span
+      className={
+        circular
+          ? 'w-8 h-8 rounded-full border border-emerald-400 flex items-center justify-center shrink-0'
+          : 'flex items-center justify-center shrink-0'
+      }
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="17"
+        height="17"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <rect x="3" y="11" width="18" height="11" rx="2" />
+        <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+      </svg>
+    </span>
+  )
+}
+
+// Encryption status display
+function EncryptionStatus({ doc }) {
+  const version = Number(doc.encryption_version)
+
+  if (version === 3) {
+    return (
+      <span className="inline-flex items-center gap-2 text-emerald-400 font-medium whitespace-nowrap">
+        <LockIcon circular />
+        Quantum-Safe V3
+      </span>
+    )
+  }
+
+  if (version === 2) {
+    return (
+      <span className="inline-flex items-center gap-2 text-cyan-400 font-medium whitespace-nowrap">
+        <LockIcon />
+        AES Encrypted V2
+      </span>
+    )
+  }
+
+  if (
+    version === 1 ||
+    doc.encryption_algorithm === 'AES-256-GCM'
+  ) {
+    return (
+      <span className="inline-flex items-center gap-2 text-blue-400 font-medium whitespace-nowrap">
+        <LockIcon />
+        AES Encrypted V1
+      </span>
+    )
+  }
+
+  return (
+    <span className="text-amber-400 font-medium whitespace-nowrap">
+      Legacy / Unknown
+    </span>
+  )
+}
+
 function App() {
   const [darkMode, setDarkMode] = useState(true)
   const [activePage, setActivePage] = useState('Dashboard')
@@ -10,18 +79,21 @@ function App() {
   const [documents, setDocuments] = useState([])
   const [selectedDocuments, setSelectedDocuments] = useState([])
   const [deletedDocuments, setDeletedDocuments] = useState([])
+
   const [loadingTrash, setLoadingTrash] = useState(false)
   const [loadingDocuments, setLoadingDocuments] = useState(false)
   const [uploading, setUploading] = useState(false)
+
   const [selectedFile, setSelectedFile] = useState(null)
   const [searchTerm, setSearchTerm] = useState('')
   const [selectedType, setSelectedType] = useState('All')
+
   const [documentError, setDocumentError] = useState('')
   const [documentMessage, setDocumentMessage] = useState('')
 
   const API_URL = 'http://127.0.0.1:8000'
 
-  // Load documents from backend
+  // Load documents
   const loadDocuments = async () => {
     if (!token) return
 
@@ -47,43 +119,42 @@ function App() {
       setLoadingDocuments(false)
     }
   }
-  // Load deleted documents from Recycle Bin
-const loadTrash = async () => {
-  if (!token) return
 
-  setLoadingTrash(true)
+  // Load Recycle Bin
+  const loadTrash = async () => {
+    if (!token) return
 
-  try {
-    const response = await fetch(
-      `${API_URL}/api/documents/trash`,
-      {
+    setLoadingTrash(true)
+
+    try {
+      const response = await fetch(`${API_URL}/api/documents/trash`, {
         headers: {
           Authorization: `Bearer ${token}`,
         },
+      })
+
+      if (!response.ok) {
+        throw new Error('Could not load Recycle Bin')
       }
-    )
 
-    if (!response.ok) {
-      throw new Error('Could not load Recycle Bin')
+      const data = await response.json()
+      setDeletedDocuments(data)
+    } catch (error) {
+      setDocumentError(error.message)
+    } finally {
+      setLoadingTrash(false)
     }
-
-    const data = await response.json()
-    setDeletedDocuments(data)
-  } catch (error) {
-    setDocumentError(error.message)
-  } finally {
-    setLoadingTrash(false)
   }
-}
 
-  // Load documents after login
-useEffect(() => {
-  if (token) {
-    loadDocuments()
-    loadTrash()
-  }
-}, [token])
-  // Upload and encrypt document
+  // Load data after login
+  useEffect(() => {
+    if (token) {
+      loadDocuments()
+      loadTrash()
+    }
+  }, [token])
+
+  // Upload document using V3 hybrid encryption
   const handleUpload = async () => {
     if (!selectedFile) {
       setDocumentError('Please select a document first.')
@@ -113,10 +184,11 @@ useEffect(() => {
       }
 
       setDocumentMessage(
-        'Document uploaded and encrypted successfully!'
+        `Document uploaded successfully using ${data.encryption || 'V3 hybrid encryption'}!`
       )
+
       setSelectedFile(null)
-      // Clear the file input
+
       const fileInput = document.getElementById('document-upload')
       if (fileInput) {
         fileInput.value = ''
@@ -130,7 +202,7 @@ useEffect(() => {
     }
   }
 
-  // Select or deselect an individual document
+  // Select or deselect document
   const handleSelectDocument = (documentId) => {
     setSelectedDocuments((previous) =>
       previous.includes(documentId)
@@ -139,9 +211,10 @@ useEffect(() => {
     )
   }
 
-  // Select or deselect all currently filtered documents
+  // Select all filtered documents
   const handleSelectAll = () => {
     const filteredIds = filteredDocuments.map((doc) => doc._id)
+
     const allSelected =
       filteredIds.length > 0 &&
       filteredIds.every((id) => selectedDocuments.includes(id))
@@ -157,13 +230,14 @@ useEffect(() => {
     }
   }
 
-  // Move selected documents to the Recycle Bin
+  // Bulk delete
   const handleBulkDelete = async () => {
     if (selectedDocuments.length === 0) return
 
     const confirmed = window.confirm(
       `Move ${selectedDocuments.length} selected document(s) to the Recycle Bin?`
     )
+
     if (!confirmed) return
 
     setDocumentError('')
@@ -181,37 +255,70 @@ useEffect(() => {
         )
       )
 
-      const failedCount = results.filter((response) => !response.ok).length
+      const failedCount = results.filter(
+        (response) => !response.ok
+      ).length
 
       setSelectedDocuments([])
+
       await loadDocuments()
       await loadTrash()
 
       if (failedCount > 0) {
-        throw new Error(`${failedCount} document(s) could not be moved to the Recycle Bin.`)
+        throw new Error(
+          `${failedCount} document(s) could not be moved to the Recycle Bin.`
+        )
       }
 
-      setDocumentMessage('Selected documents moved to the Recycle Bin.')
+      setDocumentMessage(
+        'Selected documents moved to the Recycle Bin.'
+      )
     } catch (error) {
       setDocumentError(error.message)
     }
   }
 
-  // Download and decrypt document
+  // Download and decrypt V1, V2 and V3 documents
   const handleDownload = async (doc) => {
     try {
       setDocumentError('')
       setDocumentMessage('')
 
-      const response = await fetch(
-        `${API_URL}/api/documents/${doc._id}/download`,
-        {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
+      let response
+
+      if (Number(doc.encryption_version) === 3) {
+        const password = window.prompt(
+          'Enter your account password to decrypt this document:'
+        )
+
+        if (password === null) return
+
+        if (!password.trim()) {
+          throw new Error('Password is required.')
         }
-      )
+
+        response = await fetch(
+          `${API_URL}/api/documents/${doc._id}/download`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ password }),
+          }
+        )
+      } else {
+        response = await fetch(
+          `${API_URL}/api/documents/${doc._id}/download`,
+          {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          }
+        )
+      }
 
       if (!response.ok) {
         let errorMessage = 'Download failed'
@@ -237,7 +344,6 @@ useEffect(() => {
       link.click()
       link.remove()
 
-      // Revoke URL after the browser has started downloading
       setTimeout(() => {
         window.URL.revokeObjectURL(downloadUrl)
       }, 1000)
@@ -249,11 +355,13 @@ useEffect(() => {
       setDocumentError(error.message)
     }
   }
-  // Restore document from Recycle Bin
+
+  // Restore document
   const handleRestore = async (documentId) => {
     try {
       setDocumentError('')
       setDocumentMessage('')
+
       const response = await fetch(
         `${API_URL}/api/documents/${documentId}/restore`,
         {
@@ -263,6 +371,7 @@ useEffect(() => {
           },
         }
       )
+
       const data = await response.json()
 
       if (!response.ok) {
@@ -277,12 +386,15 @@ useEffect(() => {
       setDocumentError(error.message)
     }
   }
-  // Permanently delete document from Recycle Bin
+
+  // Permanently delete document
   const handlePermanentDelete = async (documentId) => {
     const confirmed = window.confirm(
       'Are you sure you want to permanently delete this document? This action cannot be undone.'
     )
+
     if (!confirmed) return
+
     try {
       setDocumentError('')
       setDocumentMessage('')
@@ -296,51 +408,49 @@ useEffect(() => {
           },
         }
       )
-    
 
-    const data = await response.json()
+      const data = await response.json()
 
-    if (!response.ok) {
-      throw new Error(data.detail || 'Permanent deletion failed')
+      if (!response.ok) {
+        throw new Error(data.detail || 'Permanent deletion failed')
+      }
+
+      setDocumentMessage('Document permanently deleted.')
+
+      await loadTrash()
+    } catch (error) {
+      setDocumentError(error.message)
     }
-
-    setDocumentMessage('Document permanently deleted.')
-
-    await loadTrash()
-  } catch (error) {
-    setDocumentError(error.message)
   }
-}
 
-
-  // Search documents by filename or title
+  // Search and filter documents
   const filteredDocuments = documents.filter((doc) => {
-  const search = searchTerm.toLowerCase().trim()
+    const search = searchTerm.toLowerCase().trim()
 
-  const matchesSearch =
-    (doc.title || '').toLowerCase().includes(search) ||
-    (doc.original_filename || '').toLowerCase().includes(search)
+    const matchesSearch =
+      (doc.title || '').toLowerCase().includes(search) ||
+      (doc.original_filename || '').toLowerCase().includes(search)
 
-  const matchesType =
-    selectedType === 'All' ||
-    (doc.file_type || '').toLowerCase() ===
-      `.${selectedType.toLowerCase()}`
+    const matchesType =
+      selectedType === 'All' ||
+      (doc.file_type || '').toLowerCase() ===
+        `.${selectedType.toLowerCase()}`
 
-  return matchesSearch && matchesType
-})
+    return matchesSearch && matchesType
+  })
 
-  // Sidebar navigation
+  // Navigation
   const navigation = [
-  { name: 'Dashboard', icon: '▦' },
-  { name: 'My Documents', icon: '▤' },
-  { name: 'Recycle Bin', icon: '🗑' },
-  { name: 'Security Center', icon: '⬡' },
-  { name: 'Key Management', icon: '⚿' },
-  { name: 'Activity Logs', icon: '◷' },
-  { name: 'Settings', icon: '⚙' },
-]
+    { name: 'Dashboard', icon: '▦' },
+    { name: 'My Documents', icon: '▤' },
+    { name: 'Recycle Bin', icon: '🗑' },
+    { name: 'Security Center', icon: '⬡' },
+    { name: 'Key Management', icon: '⚿' },
+    { name: 'Activity Logs', icon: '◷' },
+    { name: 'Settings', icon: '⚙' },
+  ]
 
-  // Theme styles
+  // Theme
   const bg = darkMode
     ? 'bg-[#0b1120] text-white'
     : 'bg-slate-100 text-slate-900'
@@ -357,7 +467,7 @@ useEffect(() => {
     ? 'hover:bg-slate-800'
     : 'hover:bg-slate-100'
 
-  // Login screen
+  // Login
   if (!token) {
     return (
       <Login
@@ -377,28 +487,23 @@ useEffect(() => {
         <aside
           className={`hidden md:flex w-64 min-w-64 h-screen sticky top-0 flex-col border-r ${panel} p-5`}
         >
-          {/* Logo */}
           <div className="flex items-center gap-3 mb-10">
             <div className="w-11 h-11 shrink-0 rounded-xl bg-cyan-500 flex items-center justify-center text-2xl text-white">
               ◈
             </div>
 
             <div>
-              <h1 className="font-bold text-lg">
-                Quantum Vault
-              </h1>
+              <h1 className="font-bold text-lg">Quantum Vault</h1>
               <p className={`text-xs ${muted}`}>
                 Secure Digital Storage
               </p>
             </div>
           </div>
 
-          {/* Navigation heading */}
           <p className={`text-xs uppercase tracking-widest mb-4 ${muted}`}>
             Workspace
           </p>
 
-          {/* Navigation links */}
           <nav className="flex flex-col gap-2">
             {navigation.map((item) => (
               <button
@@ -418,11 +523,8 @@ useEffect(() => {
             ))}
           </nav>
 
-          {/* Bottom information */}
           <div className={`mt-auto rounded-xl p-4 border ${panel}`}>
-            <div className="text-cyan-400 text-2xl mb-2">
-              ⬡
-            </div>
+            <div className="text-cyan-400 text-2xl mb-2">⬡</div>
             <p className="font-semibold text-sm">
               Quantum-ready vision
             </p>
@@ -435,7 +537,7 @@ useEffect(() => {
         {/* Main Content */}
         <main className="flex-1 min-w-0 p-5 md:p-8">
 
-          {/* Top Bar */}
+          {/* Header */}
           <header className="flex flex-wrap items-center justify-between gap-4 mb-8">
             <div>
               <p className={`text-sm ${muted}`}>
@@ -463,7 +565,6 @@ useEffect(() => {
           {/* Dashboard */}
           {activePage === 'Dashboard' ? (
             <>
-              {/* Welcome */}
               <section className={`rounded-2xl p-6 md:p-8 mb-7 border ${panel}`}>
                 <div className="flex flex-col md:flex-row justify-between gap-6 items-start">
                   <div>
@@ -516,9 +617,9 @@ useEffect(() => {
                   },
                   {
                     label: 'Security Status',
-                    value: 'Setup Pending',
+                    value: 'V3 Enabled',
                     icon: '⬡',
-                    color: 'text-amber-400',
+                    color: 'text-emerald-400',
                   },
                   {
                     label: 'Recent Activities',
@@ -555,21 +656,19 @@ useEffect(() => {
                       Security Architecture
                     </h3>
                     <p className={`text-sm mt-1 ${muted}`}>
-                      Cryptographic technologies planned for the vault
+                      Cryptographic technologies used in the vault
                     </p>
                   </div>
 
-                  <span className="text-cyan-400 text-2xl">
-                    ⬡
-                  </span>
+                  <span className="text-cyan-400 text-2xl">⬡</span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                   {[
                     ['AES-256-GCM', 'Symmetric encryption'],
-                    ['ML-KEM', 'Post-quantum key encapsulation'],
+                    ['ML-KEM-768', 'Post-quantum key encapsulation'],
                     ['ML-DSA', 'Post-quantum digital signatures'],
-                    ['HKDF', 'Key derivation'],
+                    ['HKDF-SHA256', 'Key derivation'],
                   ].map(([name, description]) => (
                     <div
                       key={name}
@@ -577,14 +676,12 @@ useEffect(() => {
                         darkMode ? 'bg-slate-800' : 'bg-slate-50'
                       }`}
                     >
-                      <p className="font-bold text-cyan-400">
-                        {name}
-                      </p>
+                      <p className="font-bold text-cyan-400">{name}</p>
                       <p className={`text-xs mt-2 leading-5 ${muted}`}>
                         {description}
                       </p>
-                      <p className="text-xs text-amber-500 mt-3">
-                        Configuration pending
+                      <p className="text-xs text-emerald-400 mt-3">
+                        Integrated
                       </p>
                     </div>
                   ))}
@@ -612,19 +709,17 @@ useEffect(() => {
                 </div>
 
                 {loadingDocuments ? (
-                  <p className={muted}>
-                    Loading documents...
-                  </p>
+                  <p className={muted}>Loading documents...</p>
                 ) : (
                   <div className="overflow-x-auto">
-                    <table className="w-full text-sm text-left">
+                    <table className="w-full text-sm text-left border-separate border-spacing-0">
                       <thead className={muted}>
                         <tr>
-                          <th className="py-3">Document</th>
-                          <th className="py-3">Type</th>
-                          <th className="py-3">Encryption Status</th>
-                          <th className="py-3">Size</th>
-                          <th className="py-3">Date Added</th>
+                          <th className="py-3 px-4">Document</th>
+                          <th className="py-3 px-4">Type</th>
+                          <th className="py-3 px-4">Encryption Status</th>
+                          <th className="py-3 px-4">Size</th>
+                          <th className="py-3 px-4">Date Added</th>
                         </tr>
                       </thead>
 
@@ -633,7 +728,7 @@ useEffect(() => {
                           <tr>
                             <td
                               colSpan="5"
-                              className={`py-5 text-center ${muted}`}
+                              className={`py-5 px-4 text-center ${muted}`}
                             >
                               No documents uploaded yet.
                             </td>
@@ -644,34 +739,26 @@ useEffect(() => {
                               key={doc._id}
                               className="border-b border-slate-500/10"
                             >
-                              <td className="py-4 font-medium">
+                              <td className="py-4 px-4 font-medium">
                                 {doc.title}
                               </td>
 
-                              <td className="py-4 uppercase">
+                              <td className="py-4 px-4 uppercase">
                                 {doc.file_type?.replace('.', '')}
                               </td>
 
-                              <td className="py-4">
-                                {doc.encryption_algorithm === 'AES-256-GCM' ? (
-                                  <span className="text-emerald-400 font-medium">
-                                    🔒 Encrypted
-                                  </span>
-                                ) : (
-                                  <span className="text-amber-400 font-medium">
-                                    ⚠ Not verified
-                                  </span>
-                                )}
+                              <td className="py-4 px-4">
+                                <EncryptionStatus doc={doc} />
                               </td>
 
-                              <td className={`py-4 ${muted}`}>
+                              <td className={`py-4 px-4 ${muted}`}>
                                 {(
                                   (doc.file_size || 0) /
                                   (1024 * 1024)
                                 ).toFixed(2)} MB
                               </td>
 
-                              <td className={`py-4 ${muted}`}>
+                              <td className={`py-4 px-4 ${muted}`}>
                                 {new Date(
                                   doc.created_at
                                 ).toLocaleDateString()}
@@ -691,16 +778,14 @@ useEffect(() => {
             <section className={`rounded-2xl border p-6 ${panel}`}>
               <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
                 <div>
-                  <h3 className="text-xl font-bold">
-                    My Documents
-                  </h3>
+                  <h3 className="text-xl font-bold">My Documents</h3>
                   <p className={`text-sm mt-1 ${muted}`}>
                     Upload and manage your encrypted documents.
                   </p>
                 </div>
 
-                <span className="text-cyan-400 text-sm font-semibold">
-                  AES-256-GCM Protected
+                <span className="text-emerald-400 text-sm font-semibold">
+                  V3 Hybrid Encryption Enabled
                 </span>
               </div>
 
@@ -716,12 +801,10 @@ useEffect(() => {
                   Select a document
                 </label>
 
-                {/* Choose File Button */}
                 <label
                   htmlFor="document-upload"
-                  className="inline-flex items-center gap-2 cursor-pointer rounded-xl bg-cyan-500 hover:bg-cyan-600 px-5 py-3 text-white text-sm font-semibold transition duration-200 shadow-md"
+                  className="inline-flex items-center cursor-pointer rounded-xl bg-cyan-500 hover:bg-cyan-600 px-5 py-3 text-white text-sm font-semibold transition duration-200 shadow-md"
                 >
-                  <span>📁</span>
                   Choose File
                 </label>
 
@@ -730,9 +813,7 @@ useEffect(() => {
                   type="file"
                   accept=".pdf,.docx,.png,.jpg,.jpeg"
                   onChange={(event) => {
-                    setSelectedFile(
-                      event.target.files?.[0] || null
-                    )
+                    setSelectedFile(event.target.files?.[0] || null)
                     setDocumentError('')
                     setDocumentMessage('')
                   }}
@@ -745,16 +826,17 @@ useEffect(() => {
                   </p>
                 )}
 
-                {/* Upload Button */}
                 <button
                   onClick={handleUpload}
                   disabled={!selectedFile || uploading}
                   className="mt-4 rounded-xl bg-cyan-500 hover:bg-cyan-600 disabled:opacity-50 px-5 py-3 text-white text-sm font-semibold"
                 >
-                  {uploading
-                    ? 'Uploading...'
-                    : 'Upload & Encrypt'}
+                  {uploading ? 'Uploading...' : 'Upload & Encrypt'}
                 </button>
+
+                <p className={`text-xs mt-3 ${muted}`}>
+                  New uploads use ML-KEM-768 + HKDF-SHA256 + AES-256-GCM.
+                </p>
               </div>
 
               {/* Messages */}
@@ -772,33 +854,28 @@ useEffect(() => {
 
               {/* Document List Header */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
-                <h4 className="font-bold">
-                  Uploaded Documents
-                </h4>
+                <h4 className="font-bold">Uploaded Documents</h4>
 
                 <div className="flex flex-col sm:flex-row gap-3">
-                  {/* Search Documents */}
                   <input
                     type="text"
                     placeholder="Search documents..."
                     value={searchTerm}
-                    onChange={(event) =>
-                      setSearchTerm(event.target.value)
-                    }
+                    onChange={(event) => setSearchTerm(event.target.value)}
                     className={`w-full sm:w-72 rounded-xl border px-4 py-3 text-sm outline-none focus:ring-2 focus:ring-cyan-500 ${
                       darkMode
                         ? 'bg-slate-800 border-slate-700 text-white'
                         : 'bg-white border-slate-300 text-slate-900'
                     }`}
                   />
-                  {/* File Type Filter */}
+
                   <select
-                   value={selectedType}
-                   onChange={(event) => setSelectedType(event.target.value)}
-                   className={`w-full sm:w-40 rounded-xl border px-4 py-3 text-sm outline-none focus:ring-2 focus:ring-cyan-500 ${
-                    darkMode
-                    ? 'bg-slate-800 border-slate-700 text-white'
-                    : 'bg-white border-slate-300 text-slate-900'
+                    value={selectedType}
+                    onChange={(event) => setSelectedType(event.target.value)}
+                    className={`w-full sm:w-40 rounded-xl border px-4 py-3 text-sm outline-none focus:ring-2 focus:ring-cyan-500 ${
+                      darkMode
+                        ? 'bg-slate-800 border-slate-700 text-white'
+                        : 'bg-white border-slate-300 text-slate-900'
                     }`}
                   >
                     <option value="All">All Types</option>
@@ -808,10 +885,7 @@ useEffect(() => {
                     <option value="jpg">JPG</option>
                     <option value="jpeg">JPEG</option>
                   </select>
- 
- 
 
-                  {/* Delete Selected Documents */}
                   <button
                     onClick={handleBulkDelete}
                     disabled={selectedDocuments.length === 0}
@@ -820,24 +894,19 @@ useEffect(() => {
                     Delete Selected ({selectedDocuments.length})
                   </button>
 
-                  {/* Refresh Documents */}
                   <button
                     onClick={loadDocuments}
                     disabled={loadingDocuments}
                     className="text-cyan-400 text-sm px-3 py-2 rounded-xl hover:bg-slate-800 transition"
                   >
-                    {loadingDocuments
-                      ? 'Refreshing...'
-                      : '↻ Refresh'}
+                    {loadingDocuments ? 'Refreshing...' : '↻ Refresh'}
                   </button>
                 </div>
               </div>
 
               {/* Document Table */}
               {loadingDocuments ? (
-                <p className={muted}>
-                  Loading documents...
-                </p>
+                <p className={muted}>Loading documents...</p>
               ) : filteredDocuments.length === 0 ? (
                 <p className={muted}>
                   {searchTerm
@@ -846,31 +915,31 @@ useEffect(() => {
                 </p>
               ) : (
                 <div className="overflow-x-auto">
-                  <table className="w-full text-sm text-left">
+                  <table className="w-full text-sm text-left border-separate border-spacing-0">
                     <thead className={muted}>
                       <tr className="border-b border-slate-500/20">
-                      <th className="py-3">
-                        <input
-                        type="checkbox"
-                        checked={
-                          filteredDocuments.length > 0 &&
-                          filteredDocuments.every((doc) =>
-                            selectedDocuments.includes(doc._id)
-                        )
-                      }
-                      onChange={handleSelectAll}
-                      aria-label="Select all documents"
-                      className="h-4 w-4 accent-cyan-500"
-                      />
-                      </th>
-                      <th className="py-3">Document</th>
-                      <th className="py-3">Type</th>
-                      <th className="py-3">Encryption Status</th>
-                      <th className="py-3">Size</th>
-                      <th className="py-3">Date Added</th>
-                      <th className="py-3">Action</th>
+                        <th className="py-3 px-4">
+                          <input
+                            type="checkbox"
+                            checked={
+                              filteredDocuments.length > 0 &&
+                              filteredDocuments.every((doc) =>
+                                selectedDocuments.includes(doc._id)
+                              )
+                            }
+                            onChange={handleSelectAll}
+                            aria-label="Select all documents"
+                            className="h-4 w-4 accent-cyan-500"
+                          />
+                        </th>
+                        <th className="py-3 px-4">Document</th>
+                        <th className="py-3 px-4">Type</th>
+                        <th className="py-3 px-4">Encryption Status</th>
+                        <th className="py-3 px-4">Size</th>
+                        <th className="py-3 px-4">Date Added</th>
+                        <th className="py-3 px-4">Action</th>
                       </tr>
-                      </thead>
+                    </thead>
 
                     <tbody>
                       {filteredDocuments.map((doc) => (
@@ -878,52 +947,47 @@ useEffect(() => {
                           key={doc._id}
                           className="border-b border-slate-500/10"
                         >
-                          <td className="py-4">
+                          <td className="py-4 px-4">
                             <input
-                            type="checkbox"
-                            checked={selectedDocuments.includes(doc._id)}
-                            onChange={() => handleSelectDocument(doc._id)}
-                            className="h-4 w-4 accent-cyan-500"
-                            aria-label={`Select ${doc.title}`}
+                              type="checkbox"
+                              checked={selectedDocuments.includes(doc._id)}
+                              onChange={() =>
+                                handleSelectDocument(doc._id)
+                              }
+                              className="h-4 w-4 accent-cyan-500"
+                              aria-label={`Select ${doc.title}`}
                             />
-                            </td>
-                          <td className="py-4 font-medium">
+                          </td>
+
+                          <td className="py-4 px-4 font-medium">
                             {doc.title}
                           </td>
 
-                          <td className="py-4 uppercase">
+                          <td className="py-4 px-4 uppercase">
                             {doc.file_type?.replace('.', '')}
                           </td>
 
-                          <td className="py-4">
-                            {doc.encryption_algorithm === 'AES-256-GCM' ? (
-                              <span className="text-emerald-400 font-medium">
-                                🔒 Encrypted
-                              </span>
-                            ) : (
-                              <span className="text-amber-400 font-medium">
-                                ⚠ Not verified
-                              </span>
-                            )}
+                          <td className="py-4 px-4">
+                            <EncryptionStatus doc={doc} />
                           </td>
 
-                          <td className={`py-4 ${muted}`}>
+                          <td className={`py-4 px-4 ${muted}`}>
                             {(
                               (doc.file_size || 0) /
                               (1024 * 1024)
                             ).toFixed(2)} MB
                           </td>
 
-                          <td className={`py-4 ${muted}`}>
+                          <td className={`py-4 px-4 ${muted}`}>
                             {new Date(
                               doc.created_at
                             ).toLocaleDateString()}
                           </td>
 
-                          <td className="py-4">
+                          <td className="py-4 px-4">
                             <button
                               onClick={() => handleDownload(doc)}
-                              className="rounded-lg bg-cyan-500 hover:bg-cyan-600 px-3 py-2 text-white text-xs font-semibold"
+                              className="rounded-lg bg-cyan-500 hover:bg-cyan-600 px-3 py-2 text-white text-xs font-semibold whitespace-nowrap"
                             >
                               ↓ Download
                             </button>
@@ -935,24 +999,18 @@ useEffect(() => {
                 </div>
               )}
             </section>
-          
+
           ) : activePage === 'Recycle Bin' ? (
 
             /* Recycle Bin */
             <section className={`rounded-2xl border p-6 ${panel}`}>
-
-              {/* Recycle Bin Header */}
               <div className="mb-6">
-                <h3 className="text-xl font-bold">
-                  Recycle Bin
-                </h3>
-
+                <h3 className="text-xl font-bold">Recycle Bin</h3>
                 <p className={`text-sm mt-1 ${muted}`}>
                   Restore or permanently delete your removed documents.
                 </p>
               </div>
 
-              {/* Success and Error Messages */}
               {documentError && (
                 <p className="text-red-400 text-sm mb-4">
                   {documentError}
@@ -965,19 +1023,11 @@ useEffect(() => {
                 </p>
               )}
 
-              {/* Loading State */}
               {loadingTrash ? (
-                <p className={muted}>
-                  Loading deleted documents...
-                </p>
-
+                <p className={muted}>Loading deleted documents...</p>
               ) : deletedDocuments.length === 0 ? (
-
-                /* Empty Recycle Bin */
                 <div className="text-center py-12">
-                  <div className="text-5xl mb-4">
-                    🗑️
-                  </div>
+                  <div className="text-5xl mb-4">🗑️</div>
 
                   <h4 className="font-semibold text-lg">
                     Your Recycle Bin is empty
@@ -987,19 +1037,15 @@ useEffect(() => {
                     Deleted documents will appear here.
                   </p>
                 </div>
-
               ) : (
-
-                /* Deleted Documents Table */
                 <div className="overflow-x-auto">
-                  <table className="w-full text-sm text-left">
-
+                  <table className="w-full text-sm text-left border-separate border-spacing-0">
                     <thead className={muted}>
                       <tr className="border-b border-slate-500/20">
-                        <th className="py-3">Document</th>
-                        <th className="py-3">Type</th>
-                        <th className="py-3">Size</th>
-                        <th className="py-3">Actions</th>
+                        <th className="py-3 px-4">Document</th>
+                        <th className="py-3 px-4">Type</th>
+                        <th className="py-3 px-4">Size</th>
+                        <th className="py-3 px-4">Actions</th>
                       </tr>
                     </thead>
 
@@ -1009,26 +1055,23 @@ useEffect(() => {
                           key={doc._id}
                           className="border-b border-slate-500/10"
                         >
-
-                          <td className="py-4 font-medium">
+                          <td className="py-4 px-4 font-medium">
                             {doc.title}
                           </td>
 
-                          <td className="py-4 uppercase">
+                          <td className="py-4 px-4 uppercase">
                             {doc.file_type?.replace('.', '')}
                           </td>
 
-                          <td className={`py-4 ${muted}`}>
+                          <td className={`py-4 px-4 ${muted}`}>
                             {(
                               (doc.file_size || 0) /
                               (1024 * 1024)
                             ).toFixed(2)} MB
                           </td>
 
-                          <td className="py-4">
+                          <td className="py-4 px-4">
                             <div className="flex flex-wrap gap-2">
-
-                              {/* Restore Button */}
                               <button
                                 onClick={() => handleRestore(doc._id)}
                                 className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-2 text-white text-xs font-semibold transition"
@@ -1036,7 +1079,6 @@ useEffect(() => {
                                 ↶ Restore
                               </button>
 
-                              {/* Permanent Delete Button */}
                               <button
                                 onClick={() =>
                                   handlePermanentDelete(doc._id)
@@ -1045,42 +1087,35 @@ useEffect(() => {
                               >
                                 Delete Forever
                               </button>
-
                             </div>
                           </td>
-
                         </tr>
                       ))}
                     </tbody>
-
                   </table>
                 </div>
               )}
-
             </section>
 
-         
           ) : (
-              /* Other Pages */
-            <section className={`rounded-2xl border p-8 ${panel}`}>
 
-              <h3 className="text-xl font-bold">
-                {activePage}
-              </h3>
-               <p className={`mt-3 ${muted}`}>
+            /* Other Pages */
+            <section className={`rounded-2xl border p-8 ${panel}`}>
+              <h3 className="text-xl font-bold">{activePage}</h3>
+
+              <p className={`mt-3 ${muted}`}>
                 This section is planned. We will implement its functionality
                 in the next development steps.
               </p>
-                <button
+
+              <button
                 onClick={() => setActivePage('Dashboard')}
                 className="mt-5 bg-cyan-500 hover:bg-cyan-600 text-white rounded-xl px-5 py-3 text-sm transition"
               >
                 Back to Dashboard
               </button>
-
             </section>
-          )}                   
-
+          )}
 
           {/* Footer */}
           <footer className={`text-center text-xs mt-8 ${muted}`}>
