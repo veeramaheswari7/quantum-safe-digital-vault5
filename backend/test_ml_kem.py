@@ -2,6 +2,8 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 # Add the project root to Python's module search path.
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -17,19 +19,39 @@ from vault_crypto.post_quantum.ml_kem import (
 )
 
 
-def test_ml_kem_key_generation():
-    public_key, private_key = generate_ml_kem_keypair()
+# --------------------------------------------------
+# PYTEST FIXTURE
+# --------------------------------------------------
+
+@pytest.fixture
+def keypair():
+    """Generate an ML-KEM-768 keypair for tests."""
+    return generate_ml_kem_keypair()
+
+
+# --------------------------------------------------
+# TEST 1: KEY GENERATION
+# --------------------------------------------------
+
+def test_ml_kem_key_generation(keypair):
+    public_key, private_key = keypair
 
     assert len(public_key) == PUBLIC_KEY_SIZE
     assert len(private_key) == PRIVATE_KEY_SEED_SIZE
 
     print("ML-KEM-768 key generation: PASSED")
 
-    return public_key, private_key
 
+# --------------------------------------------------
+# TEST 2: ENCAPSULATION AND DECAPSULATION
+# --------------------------------------------------
 
-def test_encapsulation_and_decapsulation(public_key, private_key):
-    sender_secret, ciphertext = encapsulate_shared_secret(public_key)
+def test_encapsulation_and_decapsulation(keypair):
+    public_key, private_key = keypair
+
+    sender_secret, ciphertext = encapsulate_shared_secret(
+        public_key
+    )
 
     assert len(ciphertext) == CIPHERTEXT_SIZE
     assert len(sender_secret) == SHARED_SECRET_SIZE
@@ -46,21 +68,20 @@ def test_encapsulation_and_decapsulation(public_key, private_key):
     print("Shared secret verification: PASSED")
 
 
-def test_invalid_public_key():
-    try:
-        encapsulate_shared_secret(b"invalid")
-        raise AssertionError("Invalid public key was accepted")
-    except ValueError:
-        print("Invalid public key validation: PASSED")
+# --------------------------------------------------
+# TEST 3: INVALID PUBLIC KEY
+# --------------------------------------------------
 
+def test_invalid_public_key():
+    with pytest.raises(ValueError):
+        encapsulate_shared_secret(b"invalid")
+
+    print("Invalid public key validation: PASSED")
+
+
+# --------------------------------------------------
+# RUN TESTS DIRECTLY
+# --------------------------------------------------
 
 if __name__ == "__main__":
-    print("Starting ML-KEM-768 tests...\n")
-
-    public_key, private_key = test_ml_kem_key_generation()
-
-    test_encapsulation_and_decapsulation(public_key, private_key)
-
-    test_invalid_public_key()
-
-    print("\nAll ML-KEM-768 tests passed!")
+    pytest.main([__file__, "-v"])
