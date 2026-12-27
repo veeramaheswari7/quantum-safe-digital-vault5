@@ -9,9 +9,17 @@ from vault_crypto.post_quantum.ml_kem import (
     generate_ml_kem_keypair,
 )
 
+from vault_crypto.post_quantum.ml_dsa import (
+    generate_ml_dsa_keypair,
+)
+
 # ML-KEM-768 key sizes
-PUBLIC_KEY_SIZE = 1184
-PRIVATE_KEY_SEED_SIZE = 64
+KEM_PUBLIC_KEY_SIZE = 1184
+KEM_PRIVATE_KEY_SEED_SIZE = 64
+
+# ML-DSA-65 key sizes
+DSA_PUBLIC_KEY_SIZE = 1952
+DSA_PRIVATE_KEY_SEED_SIZE = 32
 
 # Private-key protection settings
 SALT_SIZE = 16
@@ -23,7 +31,8 @@ SCRYPT_N = 2**14
 SCRYPT_R = 8
 SCRYPT_P = 1
 
-PRIVATE_KEY_AAD = b"QSDV-ML-KEM-768-PRIVATE-KEY-V1"
+KEM_PRIVATE_KEY_AAD = b"QSDV-ML-KEM-768-PRIVATE-KEY-V1"
+DSA_PRIVATE_KEY_AAD = b"QSDV-ML-DSA-65-PRIVATE-KEY-V1"
 
 
 def generate_user_keypair():
@@ -31,11 +40,25 @@ def generate_user_keypair():
 
     public_key, private_key = generate_ml_kem_keypair()
 
-    if len(public_key) != PUBLIC_KEY_SIZE:
+    if len(public_key) != KEM_PUBLIC_KEY_SIZE:
         raise ValueError("Invalid ML-KEM public key size")
 
-    if len(private_key) != PRIVATE_KEY_SEED_SIZE:
+    if len(private_key) != KEM_PRIVATE_KEY_SEED_SIZE:
         raise ValueError("Invalid ML-KEM private key size")
+
+    return public_key, private_key
+
+
+def generate_user_signing_keypair():
+    """Generate an ML-DSA-65 public/private signing keypair."""
+
+    public_key, private_key = generate_ml_dsa_keypair()
+
+    if len(public_key) != DSA_PUBLIC_KEY_SIZE:
+        raise ValueError("Invalid ML-DSA public key size")
+
+    if len(private_key) != DSA_PRIVATE_KEY_SEED_SIZE:
+        raise ValueError("Invalid ML-DSA private key seed size")
 
     return public_key, private_key
 
@@ -60,14 +83,19 @@ def derive_wrapping_key(password: str, salt: bytes) -> bytes:
     return kdf.derive(password.encode("utf-8"))
 
 
-def protect_private_key(private_key: bytes, password: str) -> dict:
-    """Encrypt an ML-KEM private key using a password-derived key."""
+def _protect_private_key(
+    private_key: bytes,
+    password: str,
+    expected_size: int,
+    aad: bytes,
+) -> dict:
+    """Protect a private-key seed using password-derived AES-256-GCM."""
 
     if not isinstance(private_key, bytes):
         raise ValueError("Private key must be bytes")
 
-    if len(private_key) != PRIVATE_KEY_SEED_SIZE:
-        raise ValueError("Invalid ML-KEM private key size")
+    if len(private_key) != expected_size:
+        raise ValueError("Invalid private key size")
 
     salt = secrets.token_bytes(SALT_SIZE)
     nonce = secrets.token_bytes(NONCE_SIZE)
@@ -77,7 +105,7 @@ def protect_private_key(private_key: bytes, password: str) -> dict:
     encrypted_private_key = AESGCM(wrapping_key).encrypt(
         nonce,
         private_key,
-        PRIVATE_KEY_AAD,
+        aad,
     )
 
     return {
@@ -96,11 +124,13 @@ def protect_private_key(private_key: bytes, password: str) -> dict:
     }
 
 
-def unlock_private_key(
+def _unlock_private_key(
     encrypted_package: dict,
     password: str,
+    expected_size: int,
+    aad: bytes,
 ) -> bytes:
-    """Decrypt and validate a protected ML-KEM private key."""
+    """Unlock and validate a protected private-key seed."""
 
     if not isinstance(encrypted_package, dict):
         raise ValueError("Invalid encrypted private-key package")
@@ -127,8 +157,6 @@ def unlock_private_key(
     if not isinstance(ciphertext, bytes):
         raise ValueError("Invalid encrypted private key")
 
-    parameters = encrypted_package.get("kdf_parameters")
-
     expected_parameters = {
         "n": SCRYPT_N,
         "r": SCRYPT_R,
@@ -136,7 +164,7 @@ def unlock_private_key(
         "length": SCRYPT_LENGTH,
     }
 
-    if parameters != expected_parameters:
+    if encrypted_package.get("kdf_parameters") != expected_parameters:
         raise ValueError("Unsupported Scrypt parameters")
 
     wrapping_key = derive_wrapping_key(password, salt)
@@ -145,12 +173,65 @@ def unlock_private_key(
         private_key = AESGCM(wrapping_key).decrypt(
             nonce,
             ciphertext,
-            PRIVATE_KEY_AAD,
+            aad,
         )
     except InvalidTag:
         raise ValueError("Unable to unlock private key") from None
 
-    if len(private_key) != PRIVATE_KEY_SEED_SIZE:
-        raise ValueError("Invalid decrypted private key")
+    if len(private_key) != expected_size:
+        raise ValueError("Invalid decrypted private key size")
 
     return private_key
+
+
+def protect_private_key(private_key: bytes, password: str) -> dict:
+    """Protect an ML-KEM-768 private key."""
+
+    return _protect_private_key(
+        private_key,
+        password,
+        KEM_PRIVATE_KEY_SEED_SIZE,
+        KEM_PRIVATE_KEY_AAD,
+    )
+
+
+def unlock_private_key(
+    encrypted_package: dict,
+    password: str,
+) -> bytes:
+    """Unlock an ML-KEM-768 private key."""
+
+    return _unlock_private_key(
+        encrypted_package,
+        password,
+        KEM_PRIVATE_KEY_SEED_SIZE,
+        KEM_PRIVATE_KEY_AAD,
+    )
+
+
+def protect_signing_private_key(
+    private_key: bytes,
+    password: str,
+) -> dict:
+    """Protect an ML-DSA-65 signing private-key seed."""
+
+    return _protect_private_key(
+        private_key,
+        password,
+        DSA_PRIVATE_KEY_SEED_SIZE,
+        DSA_PRIVATE_KEY_AAD,
+    )
+
+
+def unlock_signing_private_key(
+    encrypted_package: dict,
+    password: str,
+) -> bytes:
+    """Unlock an ML-DSA-65 signing private-key seed."""
+
+    return _unlock_private_key(
+        encrypted_package,
+        password,
+        DSA_PRIVATE_KEY_SEED_SIZE,
+        DSA_PRIVATE_KEY_AAD,
+    )
