@@ -16,11 +16,11 @@ from fastapi import (
     HTTPException,
     UploadFile,
     File,
+    Form,
 )
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from cryptography.exceptions import InvalidTag
-from pwdlib import PasswordHash
 
 from app.api.security import get_current_user
 from app.database.connection import database
@@ -33,7 +33,15 @@ from app.services.hybrid_document_encryption import (
     decrypt_document_v3,
 )
 
-from app.services.user_key_manager import unlock_private_key
+from app.services.user_key_manager import (
+    unlock_private_key,
+    unlock_signing_private_key,
+)
+
+from vault_crypto.post_quantum.ml_dsa import (
+    sign_document,
+    verify_document_signature,
+)
 
 
 # --------------------------------------------------
@@ -47,8 +55,6 @@ router = APIRouter(
 
 documents_collection = database["documents"]
 users_collection = database["users"]
-
-password_hash = PasswordHash.recommended()
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
@@ -74,7 +80,7 @@ MAX_FILE_SIZE = 10 * 1024 * 1024
 # --------------------------------------------------
 
 class DocumentDownloadRequest(BaseModel):
-    password: str = Field(min_length=1, max_length=256)
+    vault_password: str = Field(min_length=1, max_length=256)
 
 
 # --------------------------------------------------
@@ -104,11 +110,13 @@ def create_download_response(
 # --------------------------------------------------
 # UPLOAD DOCUMENT - VERSION 3
 # ML-KEM-768 + HKDF-SHA256 + AES-256-GCM
+# ML-DSA-65 DIGITAL SIGNATURE
 # --------------------------------------------------
 
 @router.post("/upload")
 async def upload_document(
     file: UploadFile = File(...),
+    vault_password: str = Form(...),
     current_user: dict = Depends(get_current_user)
 ):
     original_filename = Path(file.filename or "").name
@@ -134,19 +142,69 @@ async def upload_document(
     file_path = UPLOAD_DIR / stored_filename
 
     try:
-        # Retrieve the user's ML-KEM public key.
-        public_key = current_user.get("ml_kem_public_key")
+        # Retrieve the user's complete key record.
+        user_record = users_collection.find_one(
+            {"_id": current_user["_id"]},
+            {
+                "ml_kem_public_key": 1,
+                "encrypted_signing_private_key": 1,
+                "signing_key_version": 1,
+                "key_version": 1
+            }
+        )
 
-        if not isinstance(public_key, (bytes, bytearray)):
+        if not user_record:
+            raise HTTPException(
+                status_code=401,
+                detail="User account not found"
+            )
+
+        # Retrieve the ML-KEM public key.
+        kem_public_key = user_record.get("ml_kem_public_key")
+
+        if not isinstance(kem_public_key, (bytes, bytearray)):
             raise HTTPException(
                 status_code=400,
                 detail="User encryption key is not configured"
             )
 
+        # Unlock the ML-DSA private signing key using vault password.
+        try:
+            encrypted_signing_key = user_record.get(
+                "encrypted_signing_private_key"
+            )
+
+            if not encrypted_signing_key:
+                raise ValueError("Signing key is missing")
+
+            signing_private_key = unlock_signing_private_key(
+                encrypted_signing_key,
+                vault_password
+            )
+
+        except Exception:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid vault password or signing key"
+            ) from None
+
+        # Sign the original document bytes.
+        try:
+            digital_signature = sign_document(
+                file_data,
+                signing_private_key
+            )
+
+        except Exception:
+            raise HTTPException(
+                status_code=500,
+                detail="Could not digitally sign document"
+            ) from None
+
         # Encrypt document using V3 hybrid encryption.
         encryption_result = encrypt_document_v3(
             file_data=file_data,
-            recipient_public_key=bytes(public_key)
+            recipient_public_key=bytes(kem_public_key)
         )
 
         # Save encrypted document.
@@ -155,7 +213,7 @@ async def upload_document(
                 encryption_result["encrypted_data"]
             )
 
-        # Store encryption metadata in MongoDB.
+        # Store encryption and signature metadata in MongoDB.
         document = {
             "title": original_filename,
             "filename": stored_filename,
@@ -169,18 +227,21 @@ async def upload_document(
             "encryption_algorithm": (
                 encryption_result["encryption_algorithm"]
             ),
-
             "kem_ciphertext": (
                 encryption_result["kem_ciphertext"]
             ),
-
             "salt": encryption_result["salt"],
             "nonce": encryption_result["nonce"],
+            "key_version": user_record.get("key_version", 1),
 
-            "key_version": current_user.get(
-                "key_version",
+            # ML-DSA digital signature metadata
+            "digital_signature": digital_signature,
+            "signature_algorithm": "ML-DSA-65",
+            "signing_key_version": user_record.get(
+                "signing_key_version",
                 1
             ),
+            "signed_at": datetime.now(timezone.utc),
 
             "status": "active",
             "created_at": datetime.now(timezone.utc)
@@ -189,11 +250,13 @@ async def upload_document(
         result = documents_collection.insert_one(document)
 
         return {
-            "message": "Document uploaded and encrypted successfully",
+            "message": "Document encrypted and digitally signed successfully",
             "document_id": str(result.inserted_id),
             "filename": original_filename,
             "encryption": encryption_result["encryption_algorithm"],
-            "encryption_version": 3
+            "encryption_version": 3,
+            "signature_algorithm": "ML-DSA-65",
+            "signature_status": "signed"
         }
 
     except HTTPException:
@@ -207,7 +270,7 @@ async def upload_document(
 
         raise HTTPException(
             status_code=500,
-            detail="Could not encrypt and upload document"
+            detail="Could not encrypt, sign and upload document"
         ) from None
 
     finally:
@@ -235,6 +298,7 @@ def get_my_documents(
         document.pop("nonce", None)
         document.pop("salt", None)
         document.pop("kem_ciphertext", None)
+        document.pop("digital_signature", None)
 
     return documents
 
@@ -260,6 +324,7 @@ def get_deleted_documents(
         document.pop("nonce", None)
         document.pop("salt", None)
         document.pop("kem_ciphertext", None)
+        document.pop("digital_signature", None)
 
     return documents
 
@@ -480,7 +545,7 @@ def download_legacy_document(
     if encryption_version == 3:
         raise HTTPException(
             status_code=405,
-            detail="V3 documents require password-protected POST download"
+            detail="V3 documents require vault-password-protected POST download"
         )
 
     file_path = UPLOAD_DIR / document["filename"]
@@ -500,7 +565,6 @@ def download_legacy_document(
     try:
         encrypted_data = file_path.read_bytes()
 
-        # Select the correct master key for V2.
         if encryption_version == 2:
             key_version = str(
                 document.get("key_version", "1")
@@ -547,7 +611,7 @@ def download_legacy_document(
 
 # --------------------------------------------------
 # DOWNLOAD V3 DOCUMENT
-# PASSWORD + ML-KEM-768 PRIVATE KEY UNLOCKING
+# VAULT PASSWORD + ML-KEM + ML-DSA VERIFICATION
 # --------------------------------------------------
 
 @router.post("/{document_id}/download")
@@ -590,12 +654,12 @@ def download_v3_document(
             detail="Encrypted file not found"
         )
 
-    # Retrieve password hash and protected private key.
+    # Retrieve the user's protected private keys and public signing key.
     user_record = users_collection.find_one(
         {"_id": current_user["_id"]},
         {
-            "password": 1,
-            "encrypted_private_key": 1
+            "encrypted_private_key": 1,
+            "ml_dsa_public_key": 1
         }
     )
 
@@ -605,36 +669,24 @@ def download_v3_document(
             detail="User authentication failed"
         )
 
-    # Verify the user's current password.
-    try:
-        password_is_valid = password_hash.verify(
-            request.password,
-            user_record.get("password", "")
-        )
-    except Exception:
-        password_is_valid = False
-
-    if not password_is_valid:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid password"
-        )
-
-    # Unlock the ML-KEM private key temporarily.
+    # Unlock ML-KEM private key using vault password.
     try:
         encrypted_private_key = user_record.get(
             "encrypted_private_key"
         )
 
+        if not encrypted_private_key:
+            raise ValueError("Encryption private key is missing")
+
         private_key = unlock_private_key(
             encrypted_private_key,
-            request.password
+            request.vault_password
         )
 
     except Exception:
         raise HTTPException(
-            status_code=500,
-            detail="Unable to unlock document encryption key"
+            status_code=401,
+            detail="Invalid vault password or encryption key"
         ) from None
 
     # Decrypt the V3 document.
@@ -643,9 +695,7 @@ def download_v3_document(
 
         original_data = decrypt_document_v3(
             encrypted_data=encrypted_data,
-            kem_ciphertext=bytes(
-                document["kem_ciphertext"]
-            ),
+            kem_ciphertext=bytes(document["kem_ciphertext"]),
             salt=bytes(document["salt"]),
             nonce=bytes(document["nonce"]),
             recipient_private_key=private_key
@@ -654,7 +704,7 @@ def download_v3_document(
     except InvalidTag:
         raise HTTPException(
             status_code=500,
-            detail="Document integrity verification failed"
+            detail="Document encryption integrity verification failed"
         )
 
     except Exception:
@@ -662,6 +712,39 @@ def download_v3_document(
             status_code=500,
             detail="Could not decrypt V3 document"
         ) from None
+
+    # Require a stored ML-DSA signature.
+    digital_signature = document.get("digital_signature")
+    dsa_public_key = user_record.get("ml_dsa_public_key")
+
+    if not digital_signature or not dsa_public_key:
+        raise HTTPException(
+            status_code=422,
+            detail="Document signature or public verification key is missing"
+        )
+
+    if document.get("signature_algorithm") != "ML-DSA-65":
+        raise HTTPException(
+            status_code=422,
+            detail="Unsupported document signature algorithm"
+        )
+
+    # Verify signature against the decrypted original document.
+    try:
+        signature_is_valid = verify_document_signature(
+            original_data,
+            bytes(digital_signature),
+            bytes(dsa_public_key)
+        )
+
+    except Exception:
+        signature_is_valid = False
+
+    if not signature_is_valid:
+        raise HTTPException(
+            status_code=422,
+            detail="Digital signature verification failed. Document may have been modified."
+        )
 
     original_filename = document.get(
         "original_filename",
