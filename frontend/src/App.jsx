@@ -61,11 +61,16 @@ function App() {
   const [documentError, setDocumentError] = useState('')
   const [documentMessage, setDocumentMessage] = useState('')
 
-  // Password modal state
+  // Vault password modal state
   const [showPasswordModal, setShowPasswordModal] = useState(false)
   const [vaultPassword, setVaultPassword] = useState('')
   const [passwordPurpose, setPasswordPurpose] = useState('')
   const [pendingDownloadDoc, setPendingDownloadDoc] = useState(null)
+
+  // Account recovery state
+  const [recoverySetupPassword, setRecoverySetupPassword] = useState('')
+  const [recoverySetupLoading, setRecoverySetupLoading] = useState(false)
+  const [accountRecoveryCode, setAccountRecoveryCode] = useState('')
 
   // --------------------------------------------------
   // NORMALIZE API DOCUMENT RESPONSE
@@ -101,7 +106,6 @@ function App() {
 
       const data = await response.json()
       setDocuments(normalizeDocuments(data))
-
     } catch (error) {
       setDocumentError(error.message)
     } finally {
@@ -131,7 +135,6 @@ function App() {
 
       const data = await response.json()
       setDeletedDocuments(normalizeDocuments(data))
-
     } catch (error) {
       setDocumentError(error.message)
     } finally {
@@ -145,6 +148,92 @@ function App() {
       loadTrash()
     }
   }, [token])
+
+  // --------------------------------------------------
+  // ACCOUNT RECOVERY SETUP
+  // --------------------------------------------------
+
+  const handleSetupAccountRecovery = async (event) => {
+    event.preventDefault()
+
+    if (!recoverySetupPassword.trim()) {
+      setDocumentError('Please enter your current login password.')
+      return
+    }
+
+    if (accountRecoveryCode) {
+      const confirmed = window.confirm(
+        'Generating a new account recovery code will invalidate your previous code. Have you saved your previous code? Continue?'
+      )
+
+      if (!confirmed) return
+    } else {
+      const confirmed = window.confirm(
+        'Generate your account recovery code now? Save it securely because you will need it if you forget your login password.'
+      )
+
+      if (!confirmed) return
+    }
+
+    setRecoverySetupLoading(true)
+    setDocumentError('')
+    setDocumentMessage('')
+    setAccountRecoveryCode('')
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/auth/setup-account-recovery`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            current_password: recoverySetupPassword,
+          }),
+        }
+      )
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(
+          data.detail || 'Could not set up account recovery.'
+        )
+      }
+
+      if (!data.account_recovery_code) {
+        throw new Error('The server did not return an account recovery code.')
+      }
+
+      setAccountRecoveryCode(data.account_recovery_code)
+      setRecoverySetupPassword('')
+
+      setDocumentMessage(
+        'Account recovery code generated successfully. Save it securely now.'
+      )
+    } catch (error) {
+      setDocumentError(error.message)
+    } finally {
+      setRecoverySetupLoading(false)
+    }
+  }
+
+  // --------------------------------------------------
+  // COPY ACCOUNT RECOVERY CODE
+  // --------------------------------------------------
+
+  const handleCopyRecoveryCode = async () => {
+    try {
+      await navigator.clipboard.writeText(accountRecoveryCode)
+      setDocumentMessage('Account recovery code copied successfully.')
+    } catch {
+      setDocumentError(
+        'Could not copy the code. Please select and copy it manually.'
+      )
+    }
+  }
 
   // --------------------------------------------------
   // OPEN PASSWORD MODAL
@@ -206,7 +295,6 @@ function App() {
       if (fileInput) fileInput.value = ''
 
       await loadDocuments()
-
     } finally {
       setUploading(false)
     }
@@ -379,7 +467,6 @@ function App() {
       await loadTrash()
 
       setDocumentMessage('Documents moved to Recycle Bin.')
-
     } catch (error) {
       setDocumentError(error.message)
     }
@@ -410,7 +497,6 @@ function App() {
       setDocumentMessage('Document restored successfully.')
       await loadDocuments()
       await loadTrash()
-
     } catch (error) {
       setDocumentError(error.message)
     }
@@ -442,7 +528,6 @@ function App() {
 
       setDocumentMessage('Document permanently deleted.')
       await loadTrash()
-
     } catch (error) {
       setDocumentError(error.message)
     }
@@ -461,6 +546,10 @@ function App() {
     : 'bg-white border-slate-200'
 
   const muted = darkMode ? 'text-slate-400' : 'text-slate-500'
+
+  const inputStyle = darkMode
+    ? 'bg-slate-800 border-slate-700 text-white'
+    : 'bg-white border-slate-300 text-slate-900'
 
   const navigation = [
     { name: 'Dashboard', icon: '▦' },
@@ -513,7 +602,11 @@ function App() {
             {navigation.map((item) => (
               <button
                 key={item.name}
-                onClick={() => setActivePage(item.name)}
+                onClick={() => {
+                  setActivePage(item.name)
+                  setDocumentError('')
+                  setDocumentMessage('')
+                }}
                 className={`flex items-center gap-3 px-4 py-3 rounded-xl text-sm text-left ${
                   activePage === item.name
                     ? 'bg-cyan-500 text-white'
@@ -691,22 +784,14 @@ function App() {
                   placeholder="Search documents..."
                   value={searchTerm}
                   onChange={(event) => setSearchTerm(event.target.value)}
-                  className={`rounded-xl border px-4 py-3 text-sm ${
-                    darkMode
-                      ? 'bg-slate-800 border-slate-700'
-                      : 'bg-white border-slate-300'
-                  }`}
+                  className={`rounded-xl border px-4 py-3 text-sm ${inputStyle}`}
                 />
 
                 <div className="flex flex-wrap gap-3">
                   <select
                     value={selectedType}
                     onChange={(event) => setSelectedType(event.target.value)}
-                    className={`rounded-xl border px-4 py-3 text-sm ${
-                      darkMode
-                        ? 'bg-slate-800 border-slate-700'
-                        : 'bg-white border-slate-300'
-                    }`}
+                    className={`rounded-xl border px-4 py-3 text-sm ${inputStyle}`}
                   >
                     <option value="All">All Types</option>
                     <option value="pdf">PDF</option>
@@ -880,9 +965,105 @@ function App() {
             </section>
           )}
 
+          {/* SETTINGS - ACCOUNT RECOVERY */}
+
+          {activePage === 'Settings' && (
+            <section className={`rounded-2xl border p-6 md:p-8 ${panel}`}>
+              <div className="mb-7">
+                <h3 className="text-xl font-bold">Account Recovery Settings</h3>
+                <p className={`mt-2 text-sm ${muted}`}>
+                  Configure a recovery code to regain access if you forget your login password.
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-5 mb-6">
+                <h4 className="font-semibold text-cyan-400 mb-2">
+                  What is an Account Recovery Code?
+                </h4>
+
+                <p className={`text-sm leading-6 ${muted}`}>
+                  Your account recovery code is a special secret that allows you
+                  to reset your account login password if you cannot sign in.
+                  It is different from your Vault Recovery Code, which is used
+                  for vault-related recovery.
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-5 mb-6">
+                <h4 className="font-semibold text-amber-400 mb-2">
+                  Important Security Warning
+                </h4>
+
+                <ul className={`list-disc pl-5 text-sm space-y-2 ${muted}`}>
+                  <li>Keep your account recovery code private.</li>
+                  <li>Store it in a secure location.</li>
+                  <li>Do not share it with anyone.</li>
+                  <li>Generating a new code invalidates your previous code.</li>
+                  <li>The code is displayed here only after successful generation.</li>
+                </ul>
+              </div>
+
+              <form onSubmit={handleSetupAccountRecovery}>
+                <label className="block text-sm font-medium mb-2">
+                  Current Login Password
+                </label>
+
+                <input
+                  type="password"
+                  value={recoverySetupPassword}
+                  onChange={(event) => setRecoverySetupPassword(event.target.value)}
+                  placeholder="Enter your current login password"
+                  autoComplete="current-password"
+                  required
+                  className={`w-full max-w-lg rounded-xl border px-4 py-3 outline-none focus:ring-2 focus:ring-cyan-500 ${inputStyle}`}
+                />
+
+                <p className={`text-xs mt-2 mb-5 ${muted}`}>
+                  Enter your account login password, not your vault password.
+                </p>
+
+                <button
+                  type="submit"
+                  disabled={recoverySetupLoading || !recoverySetupPassword.trim()}
+                  className="rounded-xl bg-cyan-500 hover:bg-cyan-600 disabled:opacity-50 px-5 py-3 text-white font-semibold"
+                >
+                  {recoverySetupLoading
+                    ? 'Generating Recovery Code...'
+                    : accountRecoveryCode
+                      ? 'Generate New Recovery Code'
+                      : 'Set Up Account Recovery'}
+                </button>
+              </form>
+
+              {accountRecoveryCode && (
+                <div className="mt-8 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-5">
+                  <h4 className="font-semibold text-emerald-400 mb-3">
+                    Your Account Recovery Code
+                  </h4>
+
+                  <p className={`text-sm mb-4 ${muted}`}>
+                    Save this code securely before leaving this page.
+                  </p>
+
+                  <div className="rounded-lg border border-slate-500/30 bg-black/20 p-4 break-all font-mono text-sm select-all">
+                    {accountRecoveryCode}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleCopyRecoveryCode}
+                    className="mt-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-5 py-3 text-white font-semibold"
+                  >
+                    Copy Recovery Code
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
+
           {/* OTHER PAGES */}
 
-          {!['Dashboard', 'My Documents', 'Recycle Bin'].includes(activePage) && (
+          {!['Dashboard', 'My Documents', 'Recycle Bin', 'Settings'].includes(activePage) && (
             <section className={`rounded-2xl border p-8 ${panel}`}>
               <h3 className="text-xl font-bold">{activePage}</h3>
               <p className={`mt-3 ${muted}`}>
