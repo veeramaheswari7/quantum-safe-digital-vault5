@@ -1,9 +1,13 @@
 
 import os
 import secrets
+import hashlib
+import hmac
+
 from datetime import datetime, timedelta, timezone
 
 import jwt
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, EmailStr, Field
 from pwdlib import PasswordHash
@@ -19,6 +23,7 @@ from app.services.user_key_manager import (
     protect_signing_private_key,
     unlock_signing_private_key,
 )
+
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
@@ -58,8 +63,18 @@ class VaultRecoveryRequest(BaseModel):
     new_vault_password: str = Field(min_length=8, max_length=256)
 
 
+class AccountRecoverySetupRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+
+
+class LoginRecoveryRequest(BaseModel):
+    email: EmailStr
+    recovery_code: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=8, max_length=256)
+
+
 # --------------------------------------------------
-# PASSWORD VALIDATION
+# HELPER FUNCTIONS
 # --------------------------------------------------
 
 def validate_different_passwords(login_password, vault_password):
@@ -68,6 +83,46 @@ def validate_different_passwords(login_password, vault_password):
             status_code=400,
             detail="Login password and vault password must be different"
         )
+
+
+def hash_recovery_code(code: str) -> str:
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def verify_password(plain_password: str, stored_hash: str) -> bool:
+    try:
+        return password_hash.verify(plain_password, stored_hash)
+    except Exception:
+        return False
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def recovery_version_filter(version: int):
+    """
+    Support both new and legacy MongoDB user records.
+    """
+    return {
+        "$or": [
+            {"account_recovery_version": version},
+            {"account_recovery_version": {"$exists": False}}
+        ]
+    }
+
+
+def recovery_lock_filter(now: datetime):
+    """
+    Match accounts that are not currently locked.
+    """
+    return {
+        "$or": [
+            {"account_recovery_locked_until": None},
+            {"account_recovery_locked_until": {"$exists": False}},
+            {"account_recovery_locked_until": {"$lte": now}}
+        ]
+    }
 
 
 # --------------------------------------------------
@@ -92,42 +147,33 @@ def register_user(user: UserRegister):
         user.vault_password
     )
 
-    # Hash the login password.
     hashed_password = password_hash.hash(user.login_password)
 
-    # Generate a high-entropy recovery code.
-    recovery_code = secrets.token_urlsafe(32)
+    vault_recovery_code = secrets.token_urlsafe(32)
 
     try:
-        # Generate ML-KEM-768 encryption keys.
         kem_public_key, kem_private_key = generate_user_keypair()
 
-        # Protect the ML-KEM private key using vault password.
         encrypted_kem_private_key = protect_private_key(
             kem_private_key,
             user.vault_password
         )
 
-        # Generate ML-DSA-65 signing keys.
-        dsa_public_key, dsa_private_key = (
-            generate_user_signing_keypair()
-        )
+        dsa_public_key, dsa_private_key = generate_user_signing_keypair()
 
-        # Protect the ML-DSA private key using vault password.
         encrypted_dsa_private_key = protect_signing_private_key(
             dsa_private_key,
             user.vault_password
         )
 
-        # Create independent recovery-protected copies.
         recovery_kem_private_key = protect_private_key(
             kem_private_key,
-            recovery_code
+            vault_recovery_code
         )
 
         recovery_dsa_private_key = protect_signing_private_key(
             dsa_private_key,
-            recovery_code
+            vault_recovery_code
         )
 
     except Exception:
@@ -141,27 +187,30 @@ def register_user(user: UserRegister):
         "email": user.email,
         "password": hashed_password,
 
-        # ML-KEM-768
         "ml_kem_public_key": kem_public_key,
         "encrypted_private_key": encrypted_kem_private_key,
         "key_algorithm": "ML-KEM-768",
         "key_version": 1,
 
-        # ML-DSA-65
         "ml_dsa_public_key": dsa_public_key,
         "encrypted_signing_private_key": encrypted_dsa_private_key,
         "signing_algorithm": "ML-DSA-65",
         "signing_key_version": 1,
 
-        # Vault metadata
         "vault_version": 1,
 
-        # Recovery-protected private-key copies
         "recovery_encrypted_private_key": recovery_kem_private_key,
         "recovery_encrypted_signing_private_key": recovery_dsa_private_key,
         "recovery_version": 1,
 
-        "created_at": datetime.now(timezone.utc)
+        "token_version": 0,
+
+        "account_recovery_code_hash": None,
+        "account_recovery_version": 0,
+        "account_recovery_failed_attempts": 0,
+        "account_recovery_locked_until": None,
+
+        "created_at": utc_now()
     }
 
     try:
@@ -173,7 +222,6 @@ def register_user(user: UserRegister):
             detail="Unable to register user"
         ) from None
 
-    # Show the recovery code only in this registration response.
     return {
         "message": "User registered successfully",
         "user_id": str(result.inserted_id),
@@ -182,9 +230,9 @@ def register_user(user: UserRegister):
         "signing_algorithm": "ML-DSA-65",
         "key_generation": "successful",
         "vault_setup": "successful",
-        "recovery_code": recovery_code,
+        "recovery_code": vault_recovery_code,
         "recovery_warning": (
-            "Save this recovery code securely. "
+            "This is your VAULT recovery code. Save it securely. "
             "It will not be displayed again."
         )
     }
@@ -207,13 +255,10 @@ def login_user(user: UserLogin):
             detail="Invalid email or password"
         )
 
-    try:
-        password_is_valid = password_hash.verify(
-            user.password,
-            existing_user.get("password", "")
-        )
-    except Exception:
-        password_is_valid = False
+    password_is_valid = verify_password(
+        user.password,
+        existing_user.get("password", "")
+    )
 
     if not password_is_valid:
         raise HTTPException(
@@ -221,11 +266,12 @@ def login_user(user: UserLogin):
             detail="Invalid email or password"
         )
 
-    expiration = datetime.now(timezone.utc) + timedelta(minutes=30)
+    expiration = utc_now() + timedelta(minutes=30)
 
     payload = {
         "sub": str(existing_user["_id"]),
         "email": existing_user["email"],
+        "ver": existing_user.get("token_version", 0),
         "exp": expiration
     }
 
@@ -251,6 +297,7 @@ def setup_vault(
     request: VaultSetupRequest,
     current_user: dict = Depends(get_current_user)
 ):
+
     validate_different_passwords(
         request.login_password,
         request.vault_password
@@ -272,38 +319,28 @@ def setup_vault(
             detail="Vault has already been configured"
         )
 
-    # Verify the existing login password.
-    try:
-        password_is_valid = password_hash.verify(
-            request.login_password,
-            user_record.get("password", "")
-        )
-    except Exception:
-        password_is_valid = False
-
-    if not password_is_valid:
+    if not verify_password(
+        request.login_password,
+        user_record.get("password", "")
+    ):
         raise HTTPException(
             status_code=401,
             detail="Invalid login password"
         )
 
     try:
-        # Unlock existing ML-KEM private key.
         kem_private_key = unlock_private_key(
             user_record["encrypted_private_key"],
             request.login_password
         )
 
-        # Unlock existing ML-DSA private key.
         dsa_private_key = unlock_signing_private_key(
             user_record["encrypted_signing_private_key"],
             request.login_password
         )
 
-        # Generate a recovery code for the existing account.
-        recovery_code = secrets.token_urlsafe(32)
+        vault_recovery_code = secrets.token_urlsafe(32)
 
-        # Protect both keys using the new vault password.
         new_kem_package = protect_private_key(
             kem_private_key,
             request.vault_password
@@ -314,15 +351,14 @@ def setup_vault(
             request.vault_password
         )
 
-        # Create independent recovery copies.
         recovery_kem_package = protect_private_key(
             kem_private_key,
-            recovery_code
+            vault_recovery_code
         )
 
         recovery_dsa_package = protect_signing_private_key(
             dsa_private_key,
-            recovery_code
+            vault_recovery_code
         )
 
     except Exception:
@@ -331,7 +367,7 @@ def setup_vault(
             detail="Could not migrate existing private keys"
         ) from None
 
-    update_result = users_collection.update_one(
+    result = users_collection.update_one(
         {
             "_id": current_user["_id"],
             "vault_version": {"$exists": False}
@@ -344,33 +380,30 @@ def setup_vault(
                 "recovery_encrypted_signing_private_key": recovery_dsa_package,
                 "vault_version": 1,
                 "recovery_version": 1,
-                "vault_updated_at": datetime.now(timezone.utc)
+                "vault_updated_at": utc_now()
             }
         }
     )
 
-    if update_result.modified_count != 1:
+    if result.modified_count != 1:
         raise HTTPException(
             status_code=409,
-            detail=(
-                "Vault migration could not be completed; "
-                "reload the account and check its status"
-            )
+            detail="Vault migration could not be completed. Reload the account."
         )
 
     return {
         "message": "Vault configured successfully",
         "vault_setup": "successful",
-        "recovery_code": recovery_code,
+        "recovery_code": vault_recovery_code,
         "recovery_warning": (
-            "Save this recovery code securely. "
+            "This is your VAULT recovery code. Save it securely. "
             "It will not be displayed again."
         )
     }
 
 
 # --------------------------------------------------
-# FORGOT VAULT PASSWORD / RECOVER VAULT
+# RECOVER VAULT PASSWORD
 # --------------------------------------------------
 
 @router.post("/recover-vault")
@@ -378,6 +411,7 @@ def recover_vault(
     request: VaultRecoveryRequest,
     current_user: dict = Depends(get_current_user)
 ):
+
     user_record = users_collection.find_one({
         "_id": current_user["_id"]
     })
@@ -388,8 +422,9 @@ def recover_vault(
             detail="User account not found"
         )
 
-    if not user_record.get("recovery_encrypted_private_key") or not user_record.get(
-        "recovery_encrypted_signing_private_key"
+    if (
+        not user_record.get("recovery_encrypted_private_key")
+        or not user_record.get("recovery_encrypted_signing_private_key")
     ):
         raise HTTPException(
             status_code=400,
@@ -397,7 +432,6 @@ def recover_vault(
         )
 
     try:
-        # Unlock both private keys using the current recovery code.
         kem_private_key = unlock_private_key(
             user_record["recovery_encrypted_private_key"],
             request.recovery_code
@@ -408,7 +442,6 @@ def recover_vault(
             request.recovery_code
         )
 
-        # Protect both private keys using the new vault password.
         new_kem_package = protect_private_key(
             kem_private_key,
             request.new_vault_password
@@ -419,10 +452,8 @@ def recover_vault(
             request.new_vault_password
         )
 
-        # Generate a fresh recovery code.
         new_recovery_code = secrets.token_urlsafe(32)
 
-        # Create new recovery-protected copies.
         new_recovery_kem_package = protect_private_key(
             kem_private_key,
             new_recovery_code
@@ -439,54 +470,258 @@ def recover_vault(
             detail="Invalid recovery code or recovery data"
         ) from None
 
-    # Use optimistic concurrency to avoid overwriting a newer
-    # recovery code if two recovery requests happen simultaneously.
     current_recovery_version = user_record.get("recovery_version", 1)
 
-    update_result = users_collection.update_one(
+    result = users_collection.update_one(
         {
             "_id": current_user["_id"],
             "recovery_version": current_recovery_version
         },
         {
             "$set": {
-                # Update vault-protected private keys.
                 "encrypted_private_key": new_kem_package,
                 "encrypted_signing_private_key": new_dsa_package,
-
-                # Replace the old recovery-protected copies.
                 "recovery_encrypted_private_key": new_recovery_kem_package,
                 "recovery_encrypted_signing_private_key": new_recovery_dsa_package,
-
-                # Increment recovery version.
                 "recovery_version": current_recovery_version + 1,
-
-                # Update timestamps.
-                "vault_updated_at": datetime.now(timezone.utc),
-                "recovery_rotated_at": datetime.now(timezone.utc)
+                "vault_updated_at": utc_now(),
+                "recovery_rotated_at": utc_now()
             }
         }
     )
 
-    if update_result.modified_count != 1:
+    if result.modified_count != 1:
         raise HTTPException(
             status_code=409,
-            detail=(
-                "Vault recovery could not be completed. "
-                "The recovery credentials may have changed. "
-                "Please try again."
-            )
+            detail="Vault recovery could not be completed. Please try again."
         )
 
-    # Return the new recovery code only once.
     return {
         "message": "Vault password recovered successfully",
         "vault_status": "updated",
         "recovery_status": "rotated",
         "recovery_code": new_recovery_code,
         "recovery_warning": (
-            "Your previous recovery code is no longer valid. "
-            "Save this new recovery code securely. "
-            "It will not be displayed again."
+            "Your previous VAULT recovery code is no longer valid. "
+            "Save this new code securely."
+        )
+    }
+
+
+# --------------------------------------------------
+# SET UP ACCOUNT RECOVERY CODE
+# --------------------------------------------------
+
+@router.post("/setup-account-recovery")
+def setup_account_recovery(
+    request: AccountRecoverySetupRequest,
+    current_user: dict = Depends(get_current_user)
+):
+
+    user_record = users_collection.find_one({
+        "_id": current_user["_id"]
+    })
+
+    if not user_record:
+        raise HTTPException(
+            status_code=404,
+            detail="User account not found"
+        )
+
+    if not verify_password(
+        request.current_password,
+        user_record.get("password", "")
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid current password"
+        )
+
+    account_recovery_code = secrets.token_urlsafe(32)
+
+    account_recovery_hash = hash_recovery_code(
+        account_recovery_code
+    )
+
+    current_version = user_record.get("account_recovery_version", 0)
+
+    version_filter = recovery_version_filter(current_version)
+
+    query = {
+        "_id": current_user["_id"],
+        "password": user_record["password"],
+        **version_filter
+    }
+
+    result = users_collection.update_one(
+        query,
+        {
+            "$set": {
+                "account_recovery_code_hash": account_recovery_hash,
+                "account_recovery_version": current_version + 1,
+                "account_recovery_failed_attempts": 0,
+                "account_recovery_locked_until": None,
+                "account_recovery_updated_at": utc_now()
+            }
+        }
+    )
+
+    if result.modified_count != 1:
+        raise HTTPException(
+            status_code=409,
+            detail="Account recovery setup could not be completed. Please try again."
+        )
+
+    return {
+        "message": "Account recovery configured successfully",
+        "account_recovery_code": account_recovery_code,
+        "warning": (
+            "This is your ACCOUNT recovery code, not your vault recovery code. "
+            "Save it securely. It will not be displayed again."
+        )
+    }
+
+
+# --------------------------------------------------
+# RECOVER FORGOTTEN LOGIN PASSWORD
+# --------------------------------------------------
+
+@router.post("/recover-login")
+def recover_login(request: LoginRecoveryRequest):
+
+    user_record = users_collection.find_one({
+        "email": request.email
+    })
+
+    invalid_recovery = HTTPException(
+        status_code=400,
+        detail="Invalid recovery details or recovery temporarily unavailable"
+    )
+
+    if not user_record:
+        raise invalid_recovery
+
+    now = utc_now()
+
+    locked_until = user_record.get("account_recovery_locked_until")
+
+    if locked_until and locked_until.tzinfo is None:
+        locked_until = locked_until.replace(tzinfo=timezone.utc)
+
+    if locked_until and locked_until > now:
+        raise invalid_recovery
+
+    stored_hash = user_record.get("account_recovery_code_hash")
+
+    if not stored_hash:
+        raise invalid_recovery
+
+    supplied_hash = hash_recovery_code(request.recovery_code)
+
+    if not hmac.compare_digest(stored_hash, supplied_hash):
+
+        lock_filter = recovery_lock_filter(now)
+
+        failure_query = {
+            "_id": user_record["_id"],
+            "account_recovery_code_hash": stored_hash,
+            **lock_filter
+        }
+
+        lock_until = now + timedelta(minutes=15)
+
+        failure_pipeline = [
+            {
+                "$set": {
+                    "account_recovery_failed_attempts": {
+                        "$add": [
+                            {
+                                "$ifNull": [
+                                    "$account_recovery_failed_attempts",
+                                    0
+                                ]
+                            },
+                            1
+                        ]
+                    }
+                }
+            },
+            {
+                "$set": {
+                    "account_recovery_locked_until": {
+                        "$cond": [
+                            {
+                                "$gte": [
+                                    "$account_recovery_failed_attempts",
+                                    5
+                                ]
+                            },
+                            {"$literal": lock_until},
+                            None
+                        ]
+                    }
+                }
+            }
+        ]
+
+        users_collection.update_one(
+            failure_query,
+            failure_pipeline
+        )
+
+        raise invalid_recovery
+
+    # Generate a new recovery code.
+    new_recovery_code = secrets.token_urlsafe(32)
+
+    new_recovery_hash = hash_recovery_code(new_recovery_code)
+
+    new_password_hash = password_hash.hash(request.new_password)
+
+    current_version = user_record.get("account_recovery_version", 0)
+
+    version_filter = recovery_version_filter(current_version)
+    lock_filter = recovery_lock_filter(now)
+
+    # IMPORTANT:
+    # Both filters contain "$or".
+    # Combining them with dictionary expansion would overwrite one.
+    # Using "$and" preserves both conditions.
+
+    reset_query = {
+        "_id": user_record["_id"],
+        "account_recovery_code_hash": stored_hash,
+        "$and": [
+            version_filter,
+            lock_filter
+        ]
+    }
+
+    result = users_collection.update_one(
+        reset_query,
+        {
+            "$set": {
+                "password": new_password_hash,
+                "account_recovery_code_hash": new_recovery_hash,
+                "account_recovery_failed_attempts": 0,
+                "account_recovery_locked_until": None,
+                "account_recovery_version": current_version + 1,
+                "password_updated_at": now
+            },
+            "$inc": {
+                "token_version": 1
+            }
+        }
+    )
+
+    if result.modified_count != 1:
+        raise invalid_recovery
+
+    return {
+        "message": "Login password reset successfully",
+        "account_recovery_code": new_recovery_code,
+        "warning": (
+            "Your previous ACCOUNT recovery code is no longer valid. "
+            "Save this new code securely."
         )
     }
