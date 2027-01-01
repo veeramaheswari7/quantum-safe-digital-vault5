@@ -9,15 +9,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from vault_crypto.post_quantum.ml_kem import (
-    generate_ml_kem_keypair,
-    encapsulate_shared_secret,
-    decapsulate_shared_secret,
-    PUBLIC_KEY_SIZE,
-    PRIVATE_KEY_SEED_SIZE,
     CIPHERTEXT_SIZE,
+    PRIVATE_KEY_SEED_SIZE,
+    PUBLIC_KEY_SIZE,
     SHARED_SECRET_SIZE,
+    decapsulate_shared_secret,
+    encapsulate_shared_secret,
+    generate_ml_kem_keypair,
 )
-
 
 # --------------------------------------------------
 # PYTEST FIXTURE

@@ -10,18 +10,17 @@ The ML-KEM shared secret is used to derive an AES key.
 
 import os
 
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from cryptography.hazmat.primitives import hashes
 
 from vault_crypto.post_quantum.ml_kem import (
-    encapsulate_shared_secret,
-    decapsulate_shared_secret,
     CIPHERTEXT_SIZE,
-    PUBLIC_KEY_SIZE,
     PRIVATE_KEY_SEED_SIZE,
+    PUBLIC_KEY_SIZE,
+    decapsulate_shared_secret,
+    encapsulate_shared_secret,
 )
-
 
 HKDF_SALT_SIZE = 32
 NONCE_SIZE = 12
@@ -30,15 +29,27 @@ AES_KEY_SIZE = 32
 HKDF_INFO = b"quantum-safe-digital-vault-hybrid-v1"
 AAD_PREFIX = b"QSDV-HYBRID-V1"
 
+ALGORITHM = "ML-KEM-768+HKDF-SHA256+AES-256-GCM"
+ENCRYPTION_VERSION = 1
 
-def derive_hybrid_key(shared_secret: bytes, salt: bytes) -> bytes:
+
+def derive_hybrid_key(
+    shared_secret: bytes,
+    salt: bytes,
+) -> bytes:
     """Derive a 256-bit AES key from an ML-KEM shared secret."""
 
-    if not isinstance(shared_secret, bytes) or len(shared_secret) != 32:
-        raise ValueError("Invalid ML-KEM shared secret")
+    if not isinstance(shared_secret, bytes):
+        raise TypeError("Shared secret must be bytes")
 
-    if not isinstance(salt, bytes) or len(salt) != HKDF_SALT_SIZE:
-        raise ValueError("Invalid HKDF salt")
+    if len(shared_secret) != 32:
+        raise ValueError("Invalid ML-KEM shared secret length")
+
+    if not isinstance(salt, bytes):
+        raise TypeError("HKDF salt must be bytes")
+
+    if len(salt) != HKDF_SALT_SIZE:
+        raise ValueError("Invalid HKDF salt length")
 
     return HKDF(
         algorithm=hashes.SHA256(),
@@ -55,8 +66,9 @@ def encrypt_hybrid(
     """
     Encrypt document data using ML-KEM-768 and AES-256-GCM.
 
-    Returns a dictionary containing the KEM ciphertext,
-    HKDF salt, AES nonce and encrypted document.
+    Returns:
+        Dictionary containing algorithm, encryption version,
+        KEM ciphertext, HKDF salt, AES nonce and encrypted data.
     """
 
     if not isinstance(plaintext, bytes):
@@ -85,6 +97,7 @@ def encrypt_hybrid(
 
     # Encrypt document.
     aesgcm = AESGCM(aes_key)
+
     encrypted_data = aesgcm.encrypt(
         nonce,
         plaintext,
@@ -92,8 +105,8 @@ def encrypt_hybrid(
     )
 
     return {
-        "algorithm": "ML-KEM-768+HKDF-SHA256+AES-256-GCM",
-        "encryption_version": 1,
+        "algorithm": ALGORITHM,
+        "encryption_version": ENCRYPTION_VERSION,
         "kem_ciphertext": kem_ciphertext,
         "salt": salt,
         "nonce": nonce,
@@ -119,12 +132,10 @@ def decrypt_hybrid(
     if len(recipient_private_key) != PRIVATE_KEY_SEED_SIZE:
         raise ValueError("Invalid ML-KEM-768 private key seed length")
 
-    if encrypted_package.get("algorithm") != (
-        "ML-KEM-768+HKDF-SHA256+AES-256-GCM"
-    ):
+    if encrypted_package.get("algorithm") != ALGORITHM:
         raise ValueError("Unsupported encryption algorithm")
 
-    if encrypted_package.get("encryption_version") != 1:
+    if encrypted_package.get("encryption_version") != ENCRYPTION_VERSION:
         raise ValueError("Unsupported encryption version")
 
     kem_ciphertext = encrypted_package.get("kem_ciphertext")
@@ -133,18 +144,27 @@ def decrypt_hybrid(
     encrypted_data = encrypted_package.get("encrypted_data")
 
     if not isinstance(kem_ciphertext, bytes):
-        raise ValueError("Invalid KEM ciphertext")
+        raise TypeError("KEM ciphertext must be bytes")
 
     if len(kem_ciphertext) != CIPHERTEXT_SIZE:
         raise ValueError("Invalid KEM ciphertext length")
 
-    if not isinstance(salt, bytes) or len(salt) != HKDF_SALT_SIZE:
-        raise ValueError("Invalid HKDF salt")
+    if not isinstance(salt, bytes):
+        raise TypeError("HKDF salt must be bytes")
 
-    if not isinstance(nonce, bytes) or len(nonce) != NONCE_SIZE:
-        raise ValueError("Invalid AES-GCM nonce")
+    if len(salt) != HKDF_SALT_SIZE:
+        raise ValueError("Invalid HKDF salt length")
 
-    if not isinstance(encrypted_data, bytes) or len(encrypted_data) < 16:
+    if not isinstance(nonce, bytes):
+        raise TypeError("AES-GCM nonce must be bytes")
+
+    if len(nonce) != NONCE_SIZE:
+        raise ValueError("Invalid AES-GCM nonce length")
+
+    if not isinstance(encrypted_data, bytes):
+        raise TypeError("Encrypted document data must be bytes")
+
+    if len(encrypted_data) < 16:
         raise ValueError("Invalid encrypted document data")
 
     # Recover the shared secret.

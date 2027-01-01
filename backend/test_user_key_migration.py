@@ -10,7 +10,6 @@ from pwdlib import PasswordHash
 
 from app.api import users
 
-
 password_hash = PasswordHash.recommended()
 
 

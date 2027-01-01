@@ -1,16 +1,15 @@
 
 import secrets
+from typing import Any
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
-
-from vault_crypto.post_quantum.ml_kem import (
-    generate_ml_kem_keypair,
-)
-
 from vault_crypto.post_quantum.ml_dsa import (
     generate_ml_dsa_keypair,
+)
+from vault_crypto.post_quantum.ml_kem import (
+    generate_ml_kem_keypair,
 )
 
 # ML-KEM-768 key sizes
@@ -35,7 +34,7 @@ KEM_PRIVATE_KEY_AAD = b"QSDV-ML-KEM-768-PRIVATE-KEY-V1"
 DSA_PRIVATE_KEY_AAD = b"QSDV-ML-DSA-65-PRIVATE-KEY-V1"
 
 
-def generate_user_keypair():
+def generate_user_keypair() -> tuple[bytes, bytes]:
     """Generate an ML-KEM-768 public/private keypair."""
 
     public_key, private_key = generate_ml_kem_keypair()
@@ -49,7 +48,7 @@ def generate_user_keypair():
     return public_key, private_key
 
 
-def generate_user_signing_keypair():
+def generate_user_signing_keypair() -> tuple[bytes, bytes]:
     """Generate an ML-DSA-65 public/private signing keypair."""
 
     public_key, private_key = generate_ml_dsa_keypair()
@@ -88,11 +87,11 @@ def _protect_private_key(
     password: str,
     expected_size: int,
     aad: bytes,
-) -> dict:
+) -> dict[str, Any]:
     """Protect a private-key seed using password-derived AES-256-GCM."""
 
     if not isinstance(private_key, bytes):
-        raise ValueError("Private key must be bytes")
+        raise TypeError("Private key must be bytes")
 
     if len(private_key) != expected_size:
         raise ValueError("Invalid private key size")
@@ -125,7 +124,7 @@ def _protect_private_key(
 
 
 def _unlock_private_key(
-    encrypted_package: dict,
+    encrypted_package: dict[str, Any],
     password: str,
     expected_size: int,
     aad: bytes,
@@ -133,7 +132,10 @@ def _unlock_private_key(
     """Unlock and validate a protected private-key seed."""
 
     if not isinstance(encrypted_package, dict):
-        raise ValueError("Invalid encrypted private-key package")
+        raise TypeError("Invalid encrypted private-key package")
+
+    if type(encrypted_package.get("version")) is not int:
+        raise ValueError("Invalid private-key package version")
 
     if encrypted_package.get("version") != 1:
         raise ValueError("Unsupported private-key package version")
@@ -154,7 +156,10 @@ def _unlock_private_key(
     if not isinstance(nonce, bytes) or len(nonce) != NONCE_SIZE:
         raise ValueError("Invalid nonce")
 
-    if not isinstance(ciphertext, bytes):
+    if (
+        not isinstance(ciphertext, bytes)
+        or len(ciphertext) < 16
+    ):
         raise ValueError("Invalid encrypted private key")
 
     expected_parameters = {
@@ -184,7 +189,10 @@ def _unlock_private_key(
     return private_key
 
 
-def protect_private_key(private_key: bytes, password: str) -> dict:
+def protect_private_key(
+    private_key: bytes,
+    password: str,
+) -> dict[str, Any]:
     """Protect an ML-KEM-768 private key."""
 
     return _protect_private_key(
@@ -196,7 +204,7 @@ def protect_private_key(private_key: bytes, password: str) -> dict:
 
 
 def unlock_private_key(
-    encrypted_package: dict,
+    encrypted_package: dict[str, Any],
     password: str,
 ) -> bytes:
     """Unlock an ML-KEM-768 private key."""
@@ -212,7 +220,7 @@ def unlock_private_key(
 def protect_signing_private_key(
     private_key: bytes,
     password: str,
-) -> dict:
+) -> dict[str, Any]:
     """Protect an ML-DSA-65 signing private-key seed."""
 
     return _protect_private_key(
@@ -224,7 +232,7 @@ def protect_signing_private_key(
 
 
 def unlock_signing_private_key(
-    encrypted_package: dict,
+    encrypted_package: dict[str, Any],
     password: str,
 ) -> bytes:
     """Unlock an ML-DSA-65 signing private-key seed."""

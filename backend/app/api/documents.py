@@ -1,48 +1,42 @@
 
-import uuid
-import shutil
 import mimetypes
-
+import shutil
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
-from datetime import datetime, timezone
 from urllib.parse import quote
 
 from bson import ObjectId
 from bson.errors import InvalidId
-
+from cryptography.exceptions import InvalidTag
 from fastapi import (
     APIRouter,
     Depends,
-    HTTPException,
-    UploadFile,
     File,
     Form,
+    HTTPException,
+    UploadFile,
 )
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from cryptography.exceptions import InvalidTag
-
-from app.api.security import get_current_user
-from app.database.connection import database
-
-from app.services.encryption import decrypt_file
-from app.services.key_manager import load_master_key
-
-from app.services.hybrid_document_encryption import (
-    encrypt_document_v3,
-    decrypt_document_v3,
-)
-
-from app.services.user_key_manager import (
-    unlock_private_key,
-    unlock_signing_private_key,
-)
-
 from vault_crypto.post_quantum.ml_dsa import (
     sign_document,
     verify_document_signature,
 )
 
+from app.api.security import get_current_user
+from app.database.connection import database
+from app.services.activity_logger import log_activity
+from app.services.encryption import decrypt_file
+from app.services.hybrid_document_encryption import (
+    decrypt_document_v3,
+    encrypt_document_v3,
+)
+from app.services.key_manager import load_master_key
+from app.services.user_key_manager import (
+    unlock_private_key,
+    unlock_signing_private_key,
+)
 
 # --------------------------------------------------
 # CONFIGURATION
@@ -63,6 +57,46 @@ TRASH_DIR = BACKEND_DIR / "trash"
 
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 TRASH_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def get_safe_storage_path(directory: Path, filename: str) -> Path:
+    """
+    Resolve a stored filename inside its designated storage directory.
+    Reject path traversal, Windows alternate data stream syntax, control
+    characters, and paths that resolve outside the storage directory.
+    """
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or filename in {".", ".."}
+        or Path(filename).name != filename
+        or "/" in filename
+        or "\\" in filename
+        or ":" in filename
+        or any(ord(character) < 32 for character in filename)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid stored document filename"
+        )
+
+    try:
+        safe_directory = directory.resolve()
+        safe_path = (safe_directory / filename).resolve()
+
+        if safe_path.parent != safe_directory:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid document file path"
+            )
+
+        return safe_path
+
+    except OSError:
+        raise HTTPException(
+            status_code=500,
+            detail="Could not resolve document file path"
+        ) from None
 
 ALLOWED_EXTENSIONS = {
     ".pdf",
@@ -142,7 +176,6 @@ async def upload_document(
     file_path = UPLOAD_DIR / stored_filename
 
     try:
-        # Retrieve the user's complete key record.
         user_record = users_collection.find_one(
             {"_id": current_user["_id"]},
             {
@@ -159,7 +192,6 @@ async def upload_document(
                 detail="User account not found"
             )
 
-        # Retrieve the ML-KEM public key.
         kem_public_key = user_record.get("ml_kem_public_key")
 
         if not isinstance(kem_public_key, (bytes, bytearray)):
@@ -168,7 +200,6 @@ async def upload_document(
                 detail="User encryption key is not configured"
             )
 
-        # Unlock the ML-DSA private signing key using vault password.
         try:
             encrypted_signing_key = user_record.get(
                 "encrypted_signing_private_key"
@@ -188,7 +219,6 @@ async def upload_document(
                 detail="Invalid vault password or signing key"
             ) from None
 
-        # Sign the original document bytes.
         try:
             digital_signature = sign_document(
                 file_data,
@@ -201,19 +231,16 @@ async def upload_document(
                 detail="Could not digitally sign document"
             ) from None
 
-        # Encrypt document using V3 hybrid encryption.
         encryption_result = encrypt_document_v3(
             file_data=file_data,
             recipient_public_key=bytes(kem_public_key)
         )
 
-        # Save encrypted document.
         with file_path.open("wb") as destination:
             destination.write(
                 encryption_result["encrypted_data"]
             )
 
-        # Store encryption and signature metadata in MongoDB.
         document = {
             "title": original_filename,
             "filename": stored_filename,
@@ -222,7 +249,6 @@ async def upload_document(
             "file_size": len(file_data),
             "owner_id": str(current_user["_id"]),
 
-            # V3 encryption metadata
             "encryption_version": 3,
             "encryption_algorithm": (
                 encryption_result["encryption_algorithm"]
@@ -234,20 +260,36 @@ async def upload_document(
             "nonce": encryption_result["nonce"],
             "key_version": user_record.get("key_version", 1),
 
-            # ML-DSA digital signature metadata
             "digital_signature": digital_signature,
             "signature_algorithm": "ML-DSA-65",
             "signing_key_version": user_record.get(
                 "signing_key_version",
                 1
             ),
-            "signed_at": datetime.now(timezone.utc),
+            "signed_at": datetime.now(UTC),
 
             "status": "active",
-            "created_at": datetime.now(timezone.utc)
+            "created_at": datetime.now(UTC)
         }
 
         result = documents_collection.insert_one(document)
+
+        # ACTIVITY LOG: SUCCESSFUL UPLOAD
+        log_activity(
+            user_id=current_user["_id"],
+            event="document.uploaded",
+            category="documents",
+            details={
+                "document_id": str(result.inserted_id),
+                "filename": original_filename,
+                "file_type": file_extension,
+                "encryption_version": 3,
+                "encryption_algorithm": encryption_result["encryption_algorithm"],
+                "signature_algorithm": "ML-DSA-65",
+                "key_version": user_record.get("key_version", 1),
+                "signing_key_version": user_record.get("signing_key_version", 1)
+            }
+        )
 
         return {
             "message": "Document encrypted and digitally signed successfully",
@@ -357,9 +399,14 @@ def delete_document(
             status_code=404,
             detail="Document not found"
         )
-
-    source_path = UPLOAD_DIR / document["filename"]
-    trash_path = TRASH_DIR / document["filename"]
+    source_path = get_safe_storage_path(
+        UPLOAD_DIR,
+        document.get("filename")
+    )
+    trash_path = get_safe_storage_path(
+        TRASH_DIR,
+        document.get("filename")
+    )
 
     if not source_path.is_file():
         raise HTTPException(
@@ -367,27 +414,67 @@ def delete_document(
             detail="Encrypted file not found in uploads"
         )
 
+    if trash_path.exists():
+        raise HTTPException(
+            status_code=409,
+            detail="A file with this stored name already exists in Recycle Bin"
+        )
+
     try:
         shutil.move(str(source_path), str(trash_path))
 
-        documents_collection.update_one(
-            {"_id": object_id},
+        update_result = documents_collection.update_one(
+            {
+                "_id": object_id,
+                "owner_id": str(current_user["_id"]),
+                "status": {"$ne": "deleted"}
+            },
             {
                 "$set": {
                     "status": "deleted",
-                    "deleted_at": datetime.now(timezone.utc)
+                    "deleted_at": datetime.now(UTC)
                 }
             }
         )
 
+        if update_result.modified_count != 1:
+            raise RuntimeError("Document status was not updated")
+
     except Exception:
+        rollback_failed = False
+
+        # Restore the encrypted file if the database update failed.
         if trash_path.exists() and not source_path.exists():
-            shutil.move(str(trash_path), str(source_path))
+            try:
+                shutil.move(str(trash_path), str(source_path))
+            except OSError:
+                rollback_failed = True
+
+        if rollback_failed:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Moving the document to Recycle Bin failed, and "
+                    "the encrypted file could not be restored. "
+                    "Manual recovery is required."
+                )
+            ) from None
 
         raise HTTPException(
             status_code=500,
             detail="Could not move document to Recycle Bin"
-        )
+        ) from None
+
+    # ACTIVITY LOG: DOCUMENT TRASHED
+    log_activity(
+        user_id=current_user["_id"],
+        event="document.trashed",
+        category="documents",
+        details={
+            "document_id": str(object_id),
+            "filename": document.get("original_filename", "unknown")
+        }
+    )
 
     return {
         "message": "Document moved to Recycle Bin successfully"
@@ -422,10 +509,14 @@ def restore_document(
             status_code=404,
             detail="Deleted document not found"
         )
-
-    trash_path = TRASH_DIR / document["filename"]
-    upload_path = UPLOAD_DIR / document["filename"]
-
+    trash_path = get_safe_storage_path(
+        TRASH_DIR,
+        document.get("filename")
+    )
+    upload_path = get_safe_storage_path(
+        UPLOAD_DIR,
+        document.get("filename")
+    )
     if not trash_path.is_file():
         raise HTTPException(
             status_code=404,
@@ -441,22 +532,57 @@ def restore_document(
     try:
         shutil.move(str(trash_path), str(upload_path))
 
-        documents_collection.update_one(
-            {"_id": object_id},
+        update_result = documents_collection.update_one(
+            {
+                "_id": object_id,
+                "owner_id": str(current_user["_id"]),
+                "status": "deleted"
+            },
             {
                 "$set": {"status": "active"},
                 "$unset": {"deleted_at": ""}
             }
         )
 
+        if update_result.modified_count != 1:
+            raise RuntimeError("Document status was not updated")
+
     except Exception:
+        rollback_failed = False
+
+        # Return the encrypted file to the Recycle Bin if the database
+        # status update failed after the file was moved.
         if upload_path.exists() and not trash_path.exists():
-            shutil.move(str(upload_path), str(trash_path))
+            try:
+                shutil.move(str(upload_path), str(trash_path))
+            except OSError:
+                rollback_failed = True
+
+        if rollback_failed:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Restoring the document failed, and the encrypted "
+                    "file could not be returned to Recycle Bin. "
+                    "Manual recovery is required."
+                )
+            ) from None
 
         raise HTTPException(
             status_code=500,
             detail="Could not restore document"
-        )
+        ) from None
+
+    # ACTIVITY LOG: DOCUMENT RESTORED
+    log_activity(
+        user_id=current_user["_id"],
+        event="document.restored",
+        category="documents",
+        details={
+            "document_id": str(object_id),
+            "filename": document.get("original_filename", "unknown")
+        }
+    )
 
     return {
         "message": "Document restored successfully"
@@ -467,22 +593,27 @@ def restore_document(
 # PERMANENTLY DELETE DOCUMENT FROM RECYCLE BIN
 # --------------------------------------------------
 
+
 @router.delete("/trash/{document_id}")
 def permanently_delete_document(
     document_id: str,
     current_user: dict = Depends(get_current_user)
 ):
+    # 1. Validate document ID.
     try:
         object_id = ObjectId(document_id)
     except InvalidId:
         raise HTTPException(
             status_code=400,
             detail="Invalid document ID"
-        )
+        ) from None
 
+    owner_id = str(current_user["_id"])
+
+    # 2. Find the deleted document belonging to this user.
     document = documents_collection.find_one({
         "_id": object_id,
-        "owner_id": str(current_user["_id"]),
+        "owner_id": owner_id,
         "status": "deleted"
     })
 
@@ -492,20 +623,114 @@ def permanently_delete_document(
             detail="Deleted document not found"
         )
 
-    trash_path = TRASH_DIR / document["filename"]
+    # 3. Validate the stored filename and resolve its path.
+    filename = document.get("filename")
 
-    if trash_path.exists():
-        trash_path.unlink()
+    if not isinstance(filename, str) or not filename:
+        raise HTTPException(
+            status_code=500,
+            detail="Invalid stored document filename"
+        )
 
-    documents_collection.delete_one({
-        "_id": object_id,
-        "owner_id": str(current_user["_id"]),
-        "status": "deleted"
-    })
+    trash_path = get_safe_storage_path(
+        TRASH_DIR,
+        filename
+    )
+    trash_directory = TRASH_DIR.resolve()
 
-    return {
+    # 4. Prepare a temporary filename in the same directory.
+    temporary_path = trash_path.with_name(
+        f".{trash_path.name}.{uuid.uuid4().hex}.deleting"
+    )
+    if not trash_path.is_file():
+        raise HTTPException(
+        status_code=404,
+        detail="Encrypted file not found in trash; document record was not deleted"
+    )
+
+    file_moved = False
+
+    try:
+        # 5. Temporarily move the encrypted file.
+        if trash_path.exists():
+            if not trash_path.is_file():
+                raise RuntimeError("Stored document is not a regular file")
+
+            temporary_path = temporary_path.resolve()
+
+            if temporary_path.parent != trash_directory:
+                raise RuntimeError("Invalid temporary file path")
+
+            trash_path.rename(temporary_path)
+            file_moved = True
+
+        # 6. Delete the database record only if it still
+        # belongs to this user and is still in the trash.
+        delete_result = documents_collection.delete_one({
+            "_id": object_id,
+            "owner_id": owner_id,
+            "status": "deleted"
+        })
+
+        if delete_result.deleted_count != 1:
+            raise RuntimeError(
+                "Document record could not be deleted"
+            )
+
+    except Exception:
+        # 7. Roll back the file move if database deletion fails.
+        if file_moved:
+            try:
+                temporary_path.rename(trash_path)
+            except OSError:
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        "Deletion failed and file restoration failed. "
+                        "Manual recovery is required."
+                    )
+                ) from None
+
+        raise HTTPException(
+            status_code=500,
+            detail="Could not permanently delete document"
+        ) from None
+
+    # 8. Database deletion succeeded.
+    # Remove the temporary encrypted file.
+    cleanup_warning = None
+
+    if file_moved:
+        try:
+            temporary_path.unlink()
+        except OSError:
+            cleanup_warning = (
+                "Document record was deleted, but temporary file "
+                "cleanup requires attention."
+            )
+
+    # 9. Log successful permanent deletion.
+    log_activity(
+        user_id=current_user["_id"],
+        event="document.permanently_deleted",
+        category="documents",
+        details={
+            "document_id": str(object_id),
+            "filename": document.get(
+                "original_filename",
+                "unknown"
+            )
+        }
+    )
+
+    response = {
         "message": "Document permanently deleted"
     }
+
+    if cleanup_warning:
+        response["cleanup_warning"] = cleanup_warning
+
+    return response
 
 
 # --------------------------------------------------
@@ -547,9 +772,10 @@ def download_legacy_document(
             status_code=405,
             detail="V3 documents require vault-password-protected POST download"
         )
-
-    file_path = UPLOAD_DIR / document["filename"]
-
+    file_path = get_safe_storage_path(
+        UPLOAD_DIR,
+        document.get("filename")
+    )
     if not file_path.is_file():
         raise HTTPException(
             status_code=404,
@@ -603,6 +829,18 @@ def download_legacy_document(
         "download"
     )
 
+    # ACTIVITY LOG: SUCCESSFUL V1/V2 DOWNLOAD
+    log_activity(
+        user_id=current_user["_id"],
+        event="document.downloaded",
+        category="documents",
+        details={
+            "document_id": str(object_id),
+            "filename": original_filename,
+            "encryption_version": encryption_version
+        }
+    )
+
     return create_download_response(
         original_data,
         original_filename
@@ -645,16 +883,16 @@ def download_v3_document(
             status_code=400,
             detail="This endpoint supports V3 documents only"
         )
-
-    file_path = UPLOAD_DIR / document["filename"]
-
+    file_path = get_safe_storage_path(
+        UPLOAD_DIR,
+        document.get("filename")
+    )
     if not file_path.is_file():
         raise HTTPException(
             status_code=404,
             detail="Encrypted file not found"
         )
 
-    # Retrieve the user's protected private keys and public signing key.
     user_record = users_collection.find_one(
         {"_id": current_user["_id"]},
         {
@@ -669,7 +907,6 @@ def download_v3_document(
             detail="User authentication failed"
         )
 
-    # Unlock ML-KEM private key using vault password.
     try:
         encrypted_private_key = user_record.get(
             "encrypted_private_key"
@@ -689,7 +926,6 @@ def download_v3_document(
             detail="Invalid vault password or encryption key"
         ) from None
 
-    # Decrypt the V3 document.
     try:
         encrypted_data = file_path.read_bytes()
 
@@ -713,7 +949,6 @@ def download_v3_document(
             detail="Could not decrypt V3 document"
         ) from None
 
-    # Require a stored ML-DSA signature.
     digital_signature = document.get("digital_signature")
     dsa_public_key = user_record.get("ml_dsa_public_key")
 
@@ -729,7 +964,6 @@ def download_v3_document(
             detail="Unsupported document signature algorithm"
         )
 
-    # Verify signature against the decrypted original document.
     try:
         signature_is_valid = verify_document_signature(
             original_data,
@@ -749,6 +983,19 @@ def download_v3_document(
     original_filename = document.get(
         "original_filename",
         "download"
+    )
+
+    # ACTIVITY LOG: SUCCESSFUL V3 DOWNLOAD
+    # This runs only after decryption and signature verification.
+    log_activity(
+        user_id=current_user["_id"],
+        event="document.downloaded",
+        category="documents",
+        details={
+            "document_id": str(object_id),
+            "filename": original_filename,
+            "encryption_version": 3
+        }
     )
 
     return create_download_response(

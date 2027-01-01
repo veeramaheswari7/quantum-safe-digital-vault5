@@ -3,14 +3,24 @@
 .env.*
 !.env.example
 
-# Python cache
+# Python
 __pycache__/
 *.py[cod]
-
-# Virtual environments
 .venv/
 venv/
+.pytest_cache/
 
-# Uploaded files
+# Node
+node_modules/
+dist/
+
+# Uploaded files and generated data
 backend/uploads/
 backend/trash/
+*.db
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx

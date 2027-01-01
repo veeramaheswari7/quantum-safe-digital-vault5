@@ -1,29 +1,26 @@
 
-import os
-import secrets
 import hashlib
 import hmac
-
-from datetime import datetime, timedelta, timezone
+import os
+import secrets
+from datetime import UTC, datetime, timedelta
 
 import jwt
-
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, EmailStr, Field
 from pwdlib import PasswordHash
+from pydantic import BaseModel, EmailStr, Field
 
-from app.database.connection import database
 from app.api.security import get_current_user
-
+from app.database.connection import database
+from app.services.activity_logger import log_activity
 from app.services.user_key_manager import (
     generate_user_keypair,
     generate_user_signing_keypair,
     protect_private_key,
-    unlock_private_key,
     protect_signing_private_key,
+    unlock_private_key,
     unlock_signing_private_key,
 )
-
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
@@ -97,13 +94,10 @@ def verify_password(plain_password: str, stored_hash: str) -> bool:
 
 
 def utc_now():
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def recovery_version_filter(version: int):
-    """
-    Support both new and legacy MongoDB user records.
-    """
     return {
         "$or": [
             {"account_recovery_version": version},
@@ -113,9 +107,6 @@ def recovery_version_filter(version: int):
 
 
 def recovery_lock_filter(now: datetime):
-    """
-    Match accounts that are not currently locked.
-    """
     return {
         "$or": [
             {"account_recovery_locked_until": None},
@@ -222,6 +213,16 @@ def register_user(user: UserRegister):
             detail="Unable to register user"
         ) from None
 
+    # ACTIVITY LOG
+    log_activity(
+        result.inserted_id,
+        "user.registered",
+        "authentication",
+        {
+            "result": "success"
+        }
+    )
+
     return {
         "message": "User registered successfully",
         "user_id": str(result.inserted_id),
@@ -279,6 +280,16 @@ def login_user(user: UserLogin):
         payload,
         JWT_SECRET_KEY,
         algorithm=JWT_ALGORITHM
+    )
+
+    # ACTIVITY LOG
+    log_activity(
+        existing_user["_id"],
+        "user.login",
+        "authentication",
+        {
+            "result": "success"
+        }
     )
 
     return {
@@ -391,6 +402,17 @@ def setup_vault(
             detail="Vault migration could not be completed. Reload the account."
         )
 
+    # ACTIVITY LOG
+    log_activity(
+        current_user["_id"],
+        "vault.configured",
+        "security",
+        {
+            "result": "success",
+            "recovery_type": "vault"
+        }
+    )
+
     return {
         "message": "Vault configured successfully",
         "vault_setup": "successful",
@@ -496,6 +518,17 @@ def recover_vault(
             detail="Vault recovery could not be completed. Please try again."
         )
 
+    # ACTIVITY LOG
+    log_activity(
+        current_user["_id"],
+        "vault.recovered",
+        "security",
+        {
+            "result": "success",
+            "recovery_type": "vault"
+        }
+    )
+
     return {
         "message": "Vault password recovered successfully",
         "vault_status": "updated",
@@ -572,6 +605,17 @@ def setup_account_recovery(
             detail="Account recovery setup could not be completed. Please try again."
         )
 
+    # ACTIVITY LOG
+    log_activity(
+        current_user["_id"],
+        "account.recovery_configured",
+        "security",
+        {
+            "result": "success",
+            "recovery_type": "account"
+        }
+    )
+
     return {
         "message": "Account recovery configured successfully",
         "account_recovery_code": account_recovery_code,
@@ -606,7 +650,7 @@ def recover_login(request: LoginRecoveryRequest):
     locked_until = user_record.get("account_recovery_locked_until")
 
     if locked_until and locked_until.tzinfo is None:
-        locked_until = locked_until.replace(tzinfo=timezone.utc)
+        locked_until = locked_until.replace(tzinfo=UTC)
 
     if locked_until and locked_until > now:
         raise invalid_recovery
@@ -671,7 +715,6 @@ def recover_login(request: LoginRecoveryRequest):
 
         raise invalid_recovery
 
-    # Generate a new recovery code.
     new_recovery_code = secrets.token_urlsafe(32)
 
     new_recovery_hash = hash_recovery_code(new_recovery_code)
@@ -682,11 +725,6 @@ def recover_login(request: LoginRecoveryRequest):
 
     version_filter = recovery_version_filter(current_version)
     lock_filter = recovery_lock_filter(now)
-
-    # IMPORTANT:
-    # Both filters contain "$or".
-    # Combining them with dictionary expansion would overwrite one.
-    # Using "$and" preserves both conditions.
 
     reset_query = {
         "_id": user_record["_id"],
@@ -716,6 +754,17 @@ def recover_login(request: LoginRecoveryRequest):
 
     if result.modified_count != 1:
         raise invalid_recovery
+
+    # ACTIVITY LOG
+    log_activity(
+        user_record["_id"],
+        "account.password_reset",
+        "security",
+        {
+            "result": "success",
+            "recovery_type": "account"
+        }
+    )
 
     return {
         "message": "Login password reset successfully",

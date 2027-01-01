@@ -1,12 +1,11 @@
 
 import pytest
 from cryptography.exceptions import InvalidTag
-
-from vault_crypto.post_quantum.ml_kem import generate_ml_kem_keypair
 from vault_crypto.hybrid.hybrid_encryption import (
-    encrypt_hybrid,
     decrypt_hybrid,
+    encrypt_hybrid,
 )
+from vault_crypto.post_quantum.ml_kem import generate_ml_kem_keypair
 
 
 def test_hybrid_encryption_decryption():

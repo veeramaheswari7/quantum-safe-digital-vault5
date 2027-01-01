@@ -1,20 +1,18 @@
 
 import copy
 import hashlib
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import jwt
 import pytest
-
 from bson import ObjectId
 from fastapi import HTTPException
-from fastapi.testclient import TestClient
 from fastapi.security import HTTPAuthorizationCredentials
+from fastapi.testclient import TestClient
 
-from app.main import app
 from app.api import auth, security
 from app.api.security import get_current_user
-
+from app.main import app
 
 # --------------------------------------------------
 # FAKE MONGODB COLLECTION
@@ -526,7 +524,7 @@ def test_old_jwt_token_invalidated_after_password_reset(
             "sub": str(env["user"]["_id"]),
             "email": "test@example.com",
             "ver": 0,
-            "exp": datetime.now(timezone.utc)
+            "exp": datetime.now(UTC)
                   + timedelta(minutes=30)
         },
         security.JWT_SECRET_KEY,
@@ -609,7 +607,7 @@ def test_account_recovery_lockout(recovery_environment):
     ]
 
     assert locked_until is not None
-    assert locked_until > datetime.now(timezone.utc)
+    assert locked_until > datetime.now(UTC)
 
     # Another incorrect attempt must not increase the count.
     extra_attempt = env["client"].post(

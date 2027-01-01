@@ -1,13 +1,13 @@
 
-import pytest
+from pathlib import Path
 
+import pytest
 from bson import ObjectId
 from fastapi.testclient import TestClient
 
-from app.main import app
-from app.api.security import get_current_user
 from app.api import documents
-
+from app.api.security import get_current_user
+from app.main import app
 
 # --------------------------------------------------
 # FAKE MONGODB COLLECTION
@@ -426,3 +426,202 @@ def test_download_rejects_incorrect_vault_password(
         response.json()["detail"]
         == "Invalid vault password or encryption key"
     )
+
+
+# --------------------------------------------------
+# PERMANENT DELETION TEST HELPERS
+# --------------------------------------------------
+
+def prepare_trash_document(env):
+    document_id = ObjectId()
+    filename = "permanent-delete-test.enc"
+
+    document = {
+        "_id": document_id,
+        "owner_id": str(env["user"]["_id"]),
+        "filename": filename,
+        "original_filename": "test.pdf",
+        "status": "deleted",
+        "encryption_version": 3
+    }
+
+    env["documents"].record = document
+
+    encrypted_file = documents.TRASH_DIR / filename
+    encrypted_file.write_bytes(b"encrypted-document")
+
+    return str(document_id), encrypted_file
+
+
+# --------------------------------------------------
+# TEST 7: SUCCESSFUL PERMANENT DELETION
+# --------------------------------------------------
+
+def test_permanent_delete_success(
+    test_environment,
+    monkeypatch
+):
+    env = test_environment
+
+    document_id, encrypted_file = prepare_trash_document(env)
+
+    def successful_delete(query):
+        assert query["_id"] == ObjectId(document_id)
+        assert query["owner_id"] == str(env["user"]["_id"])
+        assert query["status"] == "deleted"
+
+        env["documents"].record = None
+
+        return type(
+            "DeleteResult",
+            (),
+            {"deleted_count": 1}
+        )()
+
+    monkeypatch.setattr(
+        env["documents"],
+        "delete_one",
+        successful_delete
+    )
+
+    monkeypatch.setattr(
+        documents,
+        "log_activity",
+        lambda **kwargs: True
+    )
+
+    response = env["client"].delete(
+        f"/api/documents/trash/{document_id}"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["message"] == "Document permanently deleted"
+
+    assert env["documents"].record is None
+    assert not encrypted_file.exists()
+
+    temporary_files = list(
+        documents.TRASH_DIR.glob("*.deleting")
+    )
+    assert temporary_files == []
+
+
+# --------------------------------------------------
+# TEST 8: DATABASE FAILURE RESTORES ENCRYPTED FILE
+# --------------------------------------------------
+
+def test_permanent_delete_database_failure_restores_file(
+    test_environment,
+    monkeypatch
+):
+    env = test_environment
+
+    document_id, encrypted_file = prepare_trash_document(env)
+
+    def failed_delete(query):
+        raise RuntimeError("Simulated database failure")
+
+    monkeypatch.setattr(
+        env["documents"],
+        "delete_one",
+        failed_delete
+    )
+
+    monkeypatch.setattr(
+        documents,
+        "log_activity",
+        lambda **kwargs: True
+    )
+
+    response = env["client"].delete(
+        f"/api/documents/trash/{document_id}"
+    )
+
+    assert response.status_code == 500
+
+    assert (
+        response.json()["detail"]
+        == "Could not permanently delete document"
+    )
+
+    assert encrypted_file.exists()
+    assert encrypted_file.read_bytes() == b"encrypted-document"
+
+    assert env["documents"].record is not None
+
+    temporary_files = list(
+        documents.TRASH_DIR.glob("*.deleting")
+    )
+    assert temporary_files == []
+
+
+# --------------------------------------------------
+# TEST 9: TEMPORARY FILE CLEANUP FAILURE
+# --------------------------------------------------
+
+def test_permanent_delete_cleanup_failure(
+    test_environment,
+    monkeypatch
+):
+    env = test_environment
+
+    document_id, encrypted_file = prepare_trash_document(env)
+
+    def successful_delete(query):
+        env["documents"].record = None
+
+        return type(
+            "DeleteResult",
+            (),
+            {"deleted_count": 1}
+        )()
+
+    monkeypatch.setattr(
+        env["documents"],
+        "delete_one",
+        successful_delete
+    )
+
+    monkeypatch.setattr(
+        documents,
+        "log_activity",
+        lambda **kwargs: True
+    )
+
+    original_unlink = Path.unlink
+
+    def simulated_unlink(path, *args, **kwargs):
+        if path.name.endswith(".deleting"):
+            raise OSError("Simulated cleanup failure")
+
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        Path,
+        "unlink",
+        simulated_unlink
+    )
+
+    response = env["client"].delete(
+        f"/api/documents/trash/{document_id}"
+    )
+
+    assert response.status_code == 200
+
+    result = response.json()
+
+    assert result["message"] == "Document permanently deleted"
+    assert "cleanup_warning" in result
+
+    assert env["documents"].record is None
+
+    # The original filename is gone, but the temporary file
+    # remains because cleanup was deliberately made to fail.
+    assert not encrypted_file.exists()
+
+    temporary_files = list(
+        documents.TRASH_DIR.glob("*.deleting")
+    )
+
+    assert len(temporary_files) == 1
+    assert temporary_files[0].read_bytes() == b"encrypted-document"

@@ -1,11 +1,12 @@
 
+import logging
 import os
 import uuid
-import logging
-
 from pathlib import Path
+from typing import Any
+
 from app.database.connection import get_collection
-from app.services.encryption import encrypt_file_v2, decrypt_file
+from app.services.encryption import decrypt_file, encrypt_file_v2
 from app.services.key_manager import load_master_key
 
 logger = logging.getLogger(__name__)
@@ -17,12 +18,12 @@ TRASH_DIR = BASE_DIR / "trash"
 
 
 def migrate_document(
-    document: dict,
-    old_key: bytes = None,
-    new_key: bytes = None,
-    old_key_version: str = None,
-    new_key_version: str = None,
-    collection_name: str = "documents"
+    document: dict[str, Any],
+    old_key: bytes | None = None,
+    new_key: bytes | None = None,
+    old_key_version: str | None = None,
+    new_key_version: str | None = None,
+    collection_name: str = "documents",
 ) -> bool:
     """
     Safely migrate a V1 or V2 encrypted document to V2.
@@ -66,13 +67,13 @@ def migrate_document(
     # Validate collection name.
     if (
         not isinstance(collection_name, str)
-        or not collection_name
+        or not collection_name.strip()
     ):
         raise ValueError("Invalid collection name")
 
     # Validate document.
     if not isinstance(document, dict):
-        raise ValueError("Document must be a dictionary")
+        raise TypeError("Document must be a dictionary")
 
     document_id = document.get("_id")
     old_filename = document.get("filename")
@@ -85,6 +86,10 @@ def migrate_document(
         not isinstance(old_filename, str)
         or not old_filename
         or Path(old_filename).name != old_filename
+        or "/" in old_filename
+        or "\\" in old_filename
+        or ":" in old_filename
+        or any(ord(char) < 32 for char in old_filename)
     ):
         logger.error("Invalid filename: %s", document_id)
         return False
@@ -98,7 +103,7 @@ def migrate_document(
     ):
         logger.warning(
             "Unsupported encryption version: %s",
-            document_id
+            document_id,
         )
         return False
 
@@ -123,12 +128,10 @@ def migrate_document(
         return False
 
     source_key = None
-    document_key_version = None
     salt = None
 
     # Resolve source key for V2 documents.
     if encryption_version == 2:
-
         raw_key_version = document.get("key_version")
 
         if raw_key_version is None:
@@ -139,13 +142,16 @@ def migrate_document(
         if not document_key_version.isdigit():
             logger.error(
                 "Invalid or missing key version: %s",
-                document_id
+                document_id,
             )
             return False
+
         if document_key_version == new_key_version:
             raise ValueError(
-                "Document's current key version and new key version must differ"
+                "Document's current key version and new key version "
+                "must differ"
             )
+
         # Use explicitly supplied key only when its version matches.
         if (
             old_key is not None
@@ -173,7 +179,6 @@ def migrate_document(
     new_path = storage_dir / new_filename
     temp_path = storage_dir / f".{new_filename}.tmp"
 
-    db = None
     metadata_updated = False
 
     try:
@@ -182,27 +187,24 @@ def migrate_document(
 
         # Decrypt using original encryption version.
         if encryption_version == 1:
-
             plaintext = decrypt_file(
                 nonce=nonce,
                 encrypted_data=encrypted_data,
-                encryption_version=1
+                encryption_version=1,
             )
-
         else:
-
             plaintext = decrypt_file(
                 nonce=nonce,
                 encrypted_data=encrypted_data,
                 encryption_version=2,
                 salt=salt,
-                master_key=source_key
+                master_key=source_key,
             )
 
         # Encrypt using the new master key.
         encrypted_result = encrypt_file_v2(
             plaintext,
-            master_key=new_key
+            master_key=new_key,
         )
 
         # Verify the newly encrypted ciphertext.
@@ -211,7 +213,7 @@ def migrate_document(
             encrypted_data=encrypted_result["encrypted_data"],
             encryption_version=2,
             salt=encrypted_result["salt"],
-            master_key=new_key
+            master_key=new_key,
         )
 
         if verified_plaintext != plaintext:
@@ -230,8 +232,12 @@ def migrate_document(
         query = {
             "_id": document_id,
             "filename": old_filename,
-            "nonce": nonce
+            "nonce": nonce,
         }
+
+        # Isolate test documents when a test run ID exists.
+        if "test_run_id" in document:
+            query["test_run_id"] = document["test_run_id"]
 
         # Match original status.
         if "status" in document:
@@ -247,13 +253,11 @@ def migrate_document(
 
         # Match original V2 key metadata.
         if encryption_version == 2:
-
             query["salt"] = salt
-
-            if "key_version" in document:
-                query["key_version"] = document["key_version"]
-            else:
-                query["key_version"] = {"$exists": False}
+            query["key_version"] = document.get(
+                "key_version",
+                {"$exists": False},
+            )
 
         # Obtain database and selected collection.
         collection = get_collection(collection_name)
@@ -270,9 +274,9 @@ def migrate_document(
                     "encryption_algorithm": encrypted_result[
                         "encryption_algorithm"
                     ],
-                    "key_version": new_key_version
+                    "key_version": new_key_version,
                 }
-            }
+            },
         )
 
         if result.matched_count != 1:
@@ -286,23 +290,24 @@ def migrate_document(
         except OSError:
             logger.exception(
                 "Old encrypted file cleanup failed: %s",
-                document_id
+                document_id,
             )
 
         logger.info(
             "Migrated document %s from encryption V%s to key V%s",
             document_id,
             encryption_version,
-            new_key_version
+            new_key_version,
         )
 
         return True
 
     except Exception:
-
+        # Broad catch is intentional: migration must reconcile
+        # uncertain database outcomes and preserve recoverable files.
         logger.exception(
             "Migration failed for document %s",
-            document_id
+            document_id,
         )
 
         # Remove unpublished temporary file.
@@ -314,18 +319,24 @@ def migrate_document(
 
         # Resolve uncertain MongoDB update state.
         if new_path.exists() and not metadata_updated:
-
             try:
                 collection = get_collection(collection_name)
 
+                reconciliation_query = {"_id": document_id}
+
+                if "test_run_id" in document:
+                    reconciliation_query["test_run_id"] = (
+                        document["test_run_id"]
+                    )
+
                 current_document = collection.find_one(
-                    {"_id": document_id}
+                    reconciliation_query
                 )
 
                 if current_document is None:
                     logger.warning(
                         "Document state unknown. Preserving new file: %s",
-                        new_path
+                        new_path,
                     )
                     return False
 
@@ -344,7 +355,7 @@ def migrate_document(
                 if migration_confirmed:
                     logger.warning(
                         "MongoDB references new ciphertext: %s",
-                        document_id
+                        document_id,
                     )
                     return True
 
@@ -354,7 +365,8 @@ def migrate_document(
                     and current_document.get("nonce") == nonce
                     and current_document.get("status", "active") == status
                     and current_document.get(
-                        "encryption_version", 1
+                        "encryption_version",
+                        1,
                     ) == encryption_version
                 )
 
@@ -371,7 +383,7 @@ def migrate_document(
 
                     logger.info(
                         "Original document remains unchanged: %s",
-                        document_id
+                        document_id,
                     )
                     return False
 
@@ -379,14 +391,15 @@ def migrate_document(
                 logger.warning(
                     "Migration state uncertain. "
                     "Preserving new ciphertext: %s",
-                    new_path
+                    new_path,
                 )
 
             except Exception:
+                # Preserve ciphertext if reconciliation itself fails.
                 logger.exception(
                     "Could not confirm migration state. "
                     "Preserving new ciphertext: %s",
-                    new_path
+                    new_path,
                 )
 
         return metadata_updated

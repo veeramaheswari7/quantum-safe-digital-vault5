@@ -2,18 +2,18 @@
 import uuid
 from pathlib import Path
 
+import pytest
 from bson import ObjectId
+from vault_crypto.key_management.key_generation import generate_master_key
 
 from app.database.connection import get_collection
 from app.services.encryption import (
+    decrypt_file,
     encrypt_file_v1,
     encrypt_file_v2,
-    decrypt_file,
 )
-from app.services.key_migration import migrate_document
 from app.services.key_manager import load_master_key
-from vault_crypto.key_management.key_generation import generate_master_key
-
+from app.services.key_migration import migrate_document
 
 TEST_COLLECTION = "migration_test_documents"
 TEST_RUN_ID = uuid.uuid4().hex
@@ -59,15 +59,19 @@ def create_test_document(
 
     if encryption_version == 1:
         encrypted = encrypt_file_v1(plaintext)
-    else:
+    elif encryption_version == 2:
+        if not key_version:
+            raise ValueError("key_version is required for V2 encryption")
+
         master_key = load_master_key(key_version)
         encrypted = encrypt_file_v2(
             plaintext,
             master_key=master_key,
         )
-
-    file_path.write_bytes(encrypted["encrypted_data"])
-    TEST_FILES.add(file_path)
+    else:
+        raise ValueError(
+            f"Unsupported encryption version: {encryption_version}"
+        )
 
     document = {
         "_id": document_id,
@@ -82,7 +86,18 @@ def create_test_document(
         document["salt"] = encrypted["salt"]
         document["key_version"] = key_version
 
-    get_collection(TEST_COLLECTION).insert_one(document)
+    # Track the file before writing so cleanup can find it.
+    TEST_FILES.add(file_path)
+
+    try:
+        file_path.write_bytes(encrypted["encrypted_data"])
+        get_collection(TEST_COLLECTION).insert_one(document)
+    except Exception:
+        try:
+            file_path.unlink(missing_ok=True)
+        finally:
+            TEST_FILES.discard(file_path)
+        raise
 
     return document, plaintext
 
@@ -105,7 +120,6 @@ def verify_migrated_document(document_id, expected_plaintext):
 
     assert file_path.is_file()
 
-    # Track the new ciphertext too, so cleanup can remove it.
     TEST_FILES.add(file_path)
 
     decrypted = decrypt_file(
@@ -188,15 +202,13 @@ def test_deleted_document_migration():
 def test_key_version_collision():
     """Reject migration when source and destination versions match."""
 
-    plaintext = b"Key version collision test"
-
     document, _ = create_test_document(
-        plaintext,
+        b"Key version collision test",
         encryption_version=2,
         key_version=OLD_KEY_VERSION,
     )
 
-    try:
+    with pytest.raises(ValueError, match="(?i)version"):
         migrate_document(
             document=document,
             new_key=NEW_KEY,
@@ -204,14 +216,8 @@ def test_key_version_collision():
             collection_name=TEST_COLLECTION,
         )
 
-        raise AssertionError(
-            "Expected key-version collision to be rejected"
-        )
-
-    except ValueError as error:
-        assert "version" in str(error).lower()
-
     print("Key version collision protection: PASSED")
+
 
 def cleanup():
     """Remove only records and files belonging to this test run."""
@@ -219,7 +225,6 @@ def cleanup():
     try:
         collection = get_collection(TEST_COLLECTION)
 
-        # Discover any current filenames belonging to this test run.
         documents = list(
             collection.find({"test_run_id": TEST_RUN_ID})
         )
@@ -230,21 +235,28 @@ def cleanup():
             except (KeyError, TypeError):
                 print("Warning: Could not identify a test file path")
 
-        # Delete only this run's records.
         collection.delete_many({"test_run_id": TEST_RUN_ID})
 
     except Exception as error:
         print(f"Warning: Database cleanup failed: {error}")
 
-    # Remove only explicitly tracked test files.
-    for file_path in TEST_FILES:
+    for file_path in list(TEST_FILES):
         try:
             if file_path.exists():
                 file_path.unlink()
         except OSError as error:
             print(f"Warning: Could not remove {file_path}: {error}")
+        finally:
+            TEST_FILES.discard(file_path)
 
     print("Test cleanup completed")
+
+
+@pytest.fixture(autouse=True)
+def cleanup_after_each_test():
+    """Automatically clean test data after each pytest test."""
+    yield
+    cleanup()
 
 
 if __name__ == "__main__":

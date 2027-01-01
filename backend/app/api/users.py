@@ -1,12 +1,12 @@
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
 from pwdlib import PasswordHash
+from pydantic import BaseModel, Field
 
-from app.database.connection import database
 from app.api.security import get_current_user
+from app.database.connection import database
 from app.services.user_key_manager import (
     generate_user_keypair,
     protect_private_key,
@@ -76,7 +76,7 @@ def migrate_existing_user_keys(
                 "encrypted_private_key": encrypted_private_key,
                 "key_algorithm": "ML-KEM-768",
                 "key_version": 1,
-                "keys_created_at": datetime.now(timezone.utc),
+                "keys_created_at": datetime.now(UTC),
             }
         }
     )
